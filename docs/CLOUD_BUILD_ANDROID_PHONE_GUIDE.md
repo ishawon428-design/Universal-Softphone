@@ -30,10 +30,9 @@
    - Compiles the debug APK (`gradle :app:assembleDebug`)
 
 ### 3. Download & Install the APK on Your Android Phone
-1. Tap the completed **Build Universal Softphone Debug APK** workflow run.
-2. Scroll down to the **Artifacts** section.
-3. Tap **`UniPhone-UniversalSoftphone-debug-apk`** to download the `.zip` archive to your phone's `Downloads` folder.
-4. Open Android **Files** → **Downloads** → tap the downloaded `.zip` to extract **`UniPhone-UniversalSoftphone-debug.apk`**.
-5. Tap **`UniPhone-UniversalSoftphone-debug.apk`** to install.
-   - If prompted, enable **Install unknown apps** for your Files app.
-6. Launch **UniPhone** from your Android home screen and verify real SIM/eSIM discovery and live SIP registration.
+1. **Direct from GitHub Releases (Easiest — No ZIP extraction needed):**
+   - Open your repository's **Releases** page → tap the latest **`Universal Softphone (UniPhone)`** release → tap **`UniPhone-UniversalSoftphone-debug.apk`** to download directly.
+2. **Or from GitHub Actions Artifacts:**
+   - Open the completed workflow run → scroll to **Artifacts** → download **`UniPhone-UniversalSoftphone-debug-apk`** and extract the `.apk` file.
+3. Tap **`UniPhone-UniversalSoftphone-debug.apk`** in your Android **Files** app to install (allow **Install unknown apps** if prompted).
+4. Launch **UniPhone** from your Android home screen and verify real SIM/eSIM discovery and live SIP registration.

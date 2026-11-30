@@ -1,4 +1,4 @@
-name: Build Universal Softphone Debug APK
+name: Build & Release Universal Softphone APK
 
 on:
   push:
@@ -6,13 +6,18 @@ on:
   pull_request:
     branches: [ main, master ]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional Release Tag (e.g. v1.0.0). Leave blank for auto-tag.'
+        required: false
+        default: ''
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
-  build-debug-apk:
-    name: Build UniPhone Debug APK
+  build-and-release-apk:
+    name: Build & Publish UniPhone Debug APK
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -80,3 +85,25 @@ jobs:
           path: build-artifacts/UniPhone-UniversalSoftphone-debug.apk
           retention-days: 30
           if-no-files-found: error
+
+      - name: Publish APK to GitHub Releases
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ github.event.inputs.release_tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="v1.0.0-build.${{ github.run_number }}"
+          fi
+          NOTES="Universal Softphone (UniPhone) Debug APK
+          - Package: com.shawon.universalsoftphone
+          - Developer: Shawon Ahmed Abhi
+          - Tagline: One App. Every Call.
+          - Built automatically from commit ${{ github.sha }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" build-artifacts/UniPhone-UniversalSoftphone-debug.apk --clobber
+          else
+            gh release create "$TAG" build-artifacts/UniPhone-UniversalSoftphone-debug.apk \
+              --title "Universal Softphone (UniPhone) $TAG" \
+              --notes "$NOTES"
+          fi
