@@ -1,0 +1,6 @@
+{
+  "name": "Universal Softphone",
+  "description": "UniPhone — One App. Every Call. Standalone Android multi-SIM, eSIM, and RFC 3261 SIP softphone by Shawon Ahmed Abhi.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
