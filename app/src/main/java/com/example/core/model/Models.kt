@@ -7,6 +7,15 @@ enum class ThemeMode(val label: String) {
     SYSTEM("Follow System"),
 }
 
+enum class AccentPalette(val label: String, val darkPrimaryHex: Long, val lightPrimaryHex: Long) {
+    SIGNAL_TEAL("Signal Teal", 0xFF00D4AA, 0xFF00897B),
+    COBALT_BLUE("Cobalt Blue", 0xFF3B82F6, 0xFF1D4ED8),
+    EMERALD_GREEN("Emerald", 0xFF10B981, 0xFF047857),
+    AMBER_GOLD("Amber Gold", 0xFFF59E0B, 0xFFB45309),
+    CRIMSON_CORAL("Coral Red", 0xFFF43F5E, 0xFFBE123C),
+    INDIGO_VIOLET("Royal Violet", 0xFF8B5CF6, 0xFF6D28D9),
+}
+
 enum class SipTransport(val label: String, val defaultPort: Int, val protocolToken: String) {
     UDP("UDP", 5060, "UDP"),
     TCP("TCP", 5060, "TCP"),
@@ -49,6 +58,20 @@ enum class AudioRoute(val label: String) {
     WIRED_HEADSET("Headset"),
 }
 
+data class AudioOutputDeviceInfo(
+    val route: AudioRoute,
+    val displayName: String,
+    val detail: String,
+)
+
+enum class CallQualityTier(val label: String) {
+    EXCELLENT("Excellent"),
+    GOOD("Good"),
+    FAIR("Fair"),
+    POOR("Poor"),
+    UNAVAILABLE("Unavailable"),
+}
+
 data class SimSubscriptionInfo(
     val subscriptionId: Int,
     val slotIndex: Int,
@@ -71,6 +94,7 @@ data class SimSubscriptionInfo(
 
 data class SipAccountConfig(
     val id: Int = 1,
+    val profileLabel: String = "",
     val displayName: String = "",
     val username: String = "",
     val authUsername: String = "",
@@ -84,8 +108,16 @@ data class SipAccountConfig(
     val expiresSeconds: Int = 300,
     val autoRegister: Boolean = true,
     val enabled: Boolean = false,
+    val isActive: Boolean = true,
     val hasStoredPassword: Boolean = false,
 ) {
+    val effectiveProfileName: String
+        get() = profileLabel.ifBlank {
+            displayName.ifBlank {
+                if (username.isNotBlank() && domain.isNotBlank()) "$username@$domain" else "SIP Profile #$id"
+            }
+        }
+
     val effectiveAuthUsername: String
         get() = authUsername.ifBlank { username }
 
@@ -107,11 +139,19 @@ sealed interface SipRegistrationState {
         val registeredAtMillis: Long,
         val lastResponseCode: Int = 200,
         val publicAddress: String? = null,
-    ) : SipRegistrationState
+        val measuredRttMs: Long? = null,
+        val accountId: Int = 1,
+    ) : SipRegistrationState {
+        val expiresAtMillis: Long
+            get() = registeredAtMillis + (expiresSeconds * 1000L)
+    }
+
     data class Failed(
         val responseCode: Int?,
         val reason: String,
         val timestampMillis: Long = System.currentTimeMillis(),
+        val explanation: String? = null,
+        val recoveryHint: String? = null,
     ) : SipRegistrationState
 }
 
@@ -129,8 +169,14 @@ sealed interface CallRoute {
         val domain: String,
         val transport: SipTransport,
         val isRegistered: Boolean,
+        val accountId: Int = 1,
+        val profileName: String = "",
     ) : CallRoute {
-        override val label: String = "SIP • ${sipUri.ifBlank { domain }}"
+        override val label: String = if (profileName.isNotBlank()) {
+            "SIP • $profileName"
+        } else {
+            "SIP • ${sipUri.ifBlank { domain }}"
+        }
         override val shortLabel: String = "SIP ${transport.protocolToken}"
     }
 }
@@ -144,6 +190,13 @@ enum class ActiveCallPhase {
     CONNECTED,
     HOLD,
     ENDED,
+    FAILED,
+}
+
+enum class TransferState {
+    IDLE,
+    IN_PROGRESS,
+    ACCEPTED,
     FAILED,
 }
 
@@ -161,10 +214,14 @@ data class ActiveCallState(
     val isOnHold: Boolean = false,
     val audioRoute: AudioRoute = AudioRoute.EARPIECE,
     val availableAudioRoutes: List<AudioRoute> = listOf(AudioRoute.EARPIECE, AudioRoute.SPEAKER),
+    val availableAudioDevices: List<AudioOutputDeviceInfo> = emptyList(),
     val codecName: String? = null,
     val sipResponseCode: Int? = null,
     val statusDetail: String? = null,
     val dtmfSent: String = "",
+    val transferState: TransferState = TransferState.IDLE,
+    val transferStatusDetail: String? = null,
+    val signalingRttMs: Long? = null,
 ) {
     val isActive: Boolean
         get() = phase != ActiveCallPhase.IDLE && phase != ActiveCallPhase.ENDED && phase != ActiveCallPhase.FAILED
@@ -203,16 +260,69 @@ data class NetworkDiagnosticsSnapshot(
     val isVpnActive: Boolean = false,
     val localIpAddress: String? = null,
     val stunMappedAddress: String? = null,
+    val signalStrengthDbm: Int? = null,
+    val signalLevelBars: Int? = null, // 0..4 when available
+    val signalSummary: String = "Unavailable",
     val audioModeLabel: String = "Normal",
     val activeAudioDevice: String = "Default",
     val microphonePermissionGranted: Boolean = false,
     val phoneStatePermissionGranted: Boolean = false,
     val callPhonePermissionGranted: Boolean = false,
     val notificationsPermissionGranted: Boolean = false,
+    val bluetoothPermissionGranted: Boolean = false,
+    val contactsPermissionGranted: Boolean = false,
+)
+
+data class SipConnectivityTestResult(
+    val testedAtMillis: Long = System.currentTimeMillis(),
+    val host: String,
+    val port: Int,
+    val transport: SipTransport,
+    val dnsResolvedIp: String?,
+    val transportReachable: Boolean,
+    val tlsCertificateValid: Boolean?,
+    val sipOptionsStatusCode: Int?,
+    val roundTripLatencyMs: Long?,
+    val stunMappedAddress: String?,
+    val natStatusLabel: String,
+    val summary: String,
+)
+
+data class CallQualitySnapshot(
+    val tier: CallQualityTier = CallQualityTier.UNAVAILABLE,
+    val connectionStatus: String = "Idle",
+    val networkType: String = "Unavailable",
+    val activeRouteLabel: String = "None",
+    val sipRegistrationStatus: String = "Not Configured",
+    val activeCodec: String? = null,
+    val rttMs: Long? = null,
+    val jitterMs: Double? = null,
+    val packetLossPercent: Double? = null,
+    val signalSummary: String = "Unavailable",
+    val networkChangeWarning: String? = null,
+    val explanation: String = "Waiting for measurable call metrics",
+)
+
+data class PostCallQualitySummary(
+    val callId: String,
+    val remoteDisplay: String,
+    val routeLabel: String,
+    val durationSeconds: Long,
+    val codec: String?,
+    val rttMs: Long?,
+    val jitterMs: Double?,
+    val packetLossPercent: Double?,
+    val networkType: String,
+    val signalSummary: String,
+    val tier: CallQualityTier,
+    val hadNetworkChangeWarning: Boolean,
+    val sipResponseCode: Int?,
+    val timestampMillis: Long = System.currentTimeMillis(),
 )
 
 data class SoftphonePreferences(
     val themeMode: ThemeMode = ThemeMode.AMOLED,
+    val accentPalette: AccentPalette = AccentPalette.SIGNAL_TEAL,
     val routingMode: RoutingMode = RoutingMode.ASK_EVERY_TIME,
     val defaultSimSubscriptionId: Int? = null,
     val backgroundSipEnabled: Boolean = false,
@@ -222,5 +332,8 @@ data class SoftphonePreferences(
     val dialPadHapticsEnabled: Boolean = true,
     val appLockEnabled: Boolean = false,
     val hasAppLockPin: Boolean = false,
+    val biometricLockEnabled: Boolean = false,
+    val sessionTimeoutSeconds: Int = 300,
+    val maskSensitiveInfo: Boolean = false,
     val callRecordingDisclosureAccepted: Boolean = false,
 )

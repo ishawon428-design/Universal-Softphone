@@ -15,6 +15,7 @@ import com.example.app.UniversalSoftphoneApp
 import com.example.core.model.ActiveCallPhase
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
@@ -23,10 +24,10 @@ import kotlinx.coroutines.launch
 /**
  * Foreground service keeping SIP registration alive while permitted by Android OS background
  * execution rules. Uses foregroundServiceType="phoneCall" (and includes "microphone" during
- * active calls when RECORD_AUDIO is granted).
+ * active calls when RECORD_AUDIO is granted, downgrading back to phoneCall when the call ends).
  *
- * Note: Android OS force-stop terminates all services; reliable wakeup after force-stop or
- * deep Doze requires a provider-side SIP Push Proxy sending high-priority FCM wakeups.
+ * Manages collector Job instances safely so repeated onStartCommand() calls never leak duplicate
+ * StateFlow collectors.
  */
 class SipForegroundService : Service() {
 
@@ -56,6 +57,9 @@ class SipForegroundService : Service() {
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var registrationCollectorJob: Job? = null
+    private var activeCallCollectorJob: Job? = null
+    private var micForegroundActive: Boolean = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -80,8 +84,11 @@ class SipForegroundService : Service() {
             }
         }
 
-        serviceScope.launch {
+        // Replace any existing collectors so repeated starts never create duplicate observers
+        registrationCollectorJob?.cancel()
+        registrationCollectorJob = serviceScope.launch {
             container.sipEngine.registrationState.collect { regState ->
+                com.example.widget.SoftphoneQuickWidgetProvider.requestUpdate(this@SipForegroundService)
                 val updated = notifMgr.buildSipServiceNotification(regState)
                 if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
                     ContextCompat.checkSelfPermission(this@SipForegroundService, Manifest.permission.POST_NOTIFICATIONS) ==
@@ -95,7 +102,8 @@ class SipForegroundService : Service() {
             }
         }
 
-        serviceScope.launch {
+        activeCallCollectorJob?.cancel()
+        activeCallCollectorJob = serviceScope.launch {
             container.sipEngine.activeCall.collect { callState ->
                 if (callState.phase == ActiveCallPhase.RINGING_INCOMING) {
                     val prefs = container.preferencesStore.preferencesFlow.first()
@@ -104,6 +112,7 @@ class SipForegroundService : Service() {
                         callerNumber = callState.remoteNumber,
                         ringtoneUriString = prefs.ringtoneUri,
                         vibrate = prefs.vibrationEnabled,
+                        callId = callState.callId,
                     )
                 } else {
                     notifMgr.dismissIncomingCallNotification()
@@ -112,10 +121,13 @@ class SipForegroundService : Service() {
                             this@SipForegroundService,
                             Manifest.permission.RECORD_AUDIO
                         ) == PackageManager.PERMISSION_GRANTED
-                        if (hasMic) {
+                        if (hasMic && !micForegroundActive) {
                             val updated = notifMgr.buildSipServiceNotification(container.sipEngine.registrationState.value)
                             startForegroundSafely(updated, includeMicrophone = true)
                         }
+                    } else if (!callState.isActive && micForegroundActive) {
+                        val updated = notifMgr.buildSipServiceNotification(container.sipEngine.registrationState.value)
+                        startForegroundSafely(updated, includeMicrophone = false)
                     }
                 }
             }
@@ -135,10 +147,13 @@ class SipForegroundService : Service() {
             } else {
                 startForeground(CallNotificationManager.NOTIF_ID_SIP_SERVICE, notification)
             }
+            micForegroundActive = includeMicrophone
         }
     }
 
     override fun onDestroy() {
+        registrationCollectorJob?.cancel()
+        activeCallCollectorJob?.cancel()
         serviceScope.cancel()
         super.onDestroy()
     }

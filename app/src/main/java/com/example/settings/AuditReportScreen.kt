@@ -95,12 +95,12 @@ fun AuditReportScreen(
                         Spacer(Modifier.height(8.dp))
                         AuditBullets(
                             listOf(
-                                "Modular Kotlin + Compose MVVM architecture (app, core, telephony, sip, routing, dialer, contacts, recents, incall, settings, notifications).",
-                                "Smart Call Routing Engine: SIP URI detection, contact-specific routes, default SIM/SIP preferences, and strict user-confirmed fallback (never silently switches failed SIP to paid SIM).",
-                                "RFC 3261 SIP message parser, RFC 2617/7616 MD5 & SHA-256 Digest Auth, SDP offer/answer, and G.711 PCMU/PCMA codec math.",
-                                "Room local persistence for contacts, favorites, speed dials, call logs, notes, and follow-up reminders; vCard (.vcf) and CSV exports via Android SAF.",
-                                "Android Keystore AES-256-GCM encrypted SIP password storage, PBKDF2-HMAC-SHA256 App Lock PIN, strict log redaction, cloud-backup exclusion, and secure data wipe.",
-                                "T9 predictive dialer search, AMOLED / Dark / Light themes, responsive NavigationBar/NavigationRail, and custom adaptive launcher icon.",
+                                "Modular Kotlin + Compose MVVM architecture (app, core, telephony, sip, routing, dialer, contacts, recents, incall, settings, notifications, billing, widget).",
+                                "Smart Call Routing Engine: SIP URI detection, contact-specific SIM/SIP profile routes, default SIM/SIP preferences, and strict user-confirmed fallback (never silently switches failed SIP to paid SIM).",
+                                "RFC 3261 SIP signaling (REGISTER, INVITE, ACK, BYE, CANCEL, Hold re-INVITE, DTMF INFO + RFC 4733, Blind Transfer REFER), MD5/SHA-256 Digest Auth, SDP offer/answer, and G.711 PCMU/PCMA codec math.",
+                                "Room v3 non-destructive persistence (MIGRATION_1_2, MIGRATION_2_3) for contacts, favorites, speed dials, duplicate merging, call logs, quality history, notes, reminders, multi-SIP profiles, and commercial licensing.",
+                                "Android Keystore AES-256-GCM SIP password storage, BiometricPrompt + PBKDF2-HMAC-SHA256 PIN App Lock with auto-timeout, sensitive info masking, CrashGuard redaction, and AES-256-GCM encrypted backup & restore.",
+                                "T9 predictive search, AMOLED / Dark / Light / System themes, 4 custom accent palettes, Home Screen Quick Widget, Call Quality Monitor, and reliability guards (registration deduplication, network switch debouncer, long-call RTP tracker).",
                             )
                         )
                     }

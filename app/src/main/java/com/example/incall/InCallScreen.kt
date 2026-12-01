@@ -7,6 +7,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -26,22 +27,32 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.PhoneForwarded
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.BluetoothAudio
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CallEnd
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Dialpad
+import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Headset
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
+import androidx.compose.material.icons.filled.NetworkCheck
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PhoneInTalk
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.WifiCalling3
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -54,19 +65,21 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.app.UniversalSoftphoneApp
 import com.example.core.model.ActiveCallPhase
 import com.example.core.model.AudioRoute
+import com.example.core.model.CallQualityTier
+import com.example.core.model.TransferState
 import com.example.core.ui.ContactAvatar
 import com.example.core.ui.DialPadKey
 import com.example.core.ui.RouteBadgePill
@@ -85,10 +98,14 @@ fun InCallScreen(
     val call by viewModel.activeCall.collectAsStateWithLifecycle()
     val rtp by viewModel.rtpStats.collectAsStateWithLifecycle()
     val elapsed by viewModel.elapsedSeconds.collectAsStateWithLifecycle()
+    val quality by viewModel.liveQuality.collectAsStateWithLifecycle()
+    val networkWarning by viewModel.networkChangeWarning.collectAsStateWithLifecycle()
     val ext = LocalSoftphoneColors.current
 
     var showDtmfSheet by remember { mutableStateOf(false) }
     var showAudioSheet by remember { mutableStateOf(false) }
+    var showTransferDialog by remember { mutableStateOf(false) }
+    var showConferenceDialog by remember { mutableStateOf(false) }
 
     BackHandler {
         if (!call.isActive) onClose()
@@ -98,6 +115,14 @@ fun InCallScreen(
         if (call.phase == ActiveCallPhase.IDLE) {
             onClose()
         }
+    }
+
+    val qualityColor = when (quality.tier) {
+        CallQualityTier.EXCELLENT -> ext.callActive
+        CallQualityTier.GOOD -> ext.sipAccent
+        CallQualityTier.FAIR -> ext.callHold
+        CallQualityTier.POOR -> ext.callEnd
+        CallQualityTier.UNAVAILABLE -> Color(0xFF94A3B8)
     }
 
     Box(
@@ -120,22 +145,36 @@ fun InCallScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .widthIn(max = 520.dp)
-                .padding(horizontal = 24.dp, vertical = 20.dp),
+                .padding(horizontal = 24.dp, vertical = 16.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.SpaceBetween,
         ) {
-            // Top Status Header
+            // Top Status Header + Live Quality Indicator + Network Change Warning
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth(),
             ) {
-                RouteBadgePill(
-                    label = call.routeLabel.ifBlank { "SIP VoIP" },
-                    accentColor = ext.sipAccent,
-                    selected = true,
-                    pulsingDot = call.isActive,
-                    icon = Icons.Default.WifiCalling3,
-                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    RouteBadgePill(
+                        label = call.routeLabel.ifBlank { "SIP VoIP" },
+                        accentColor = ext.sipAccent,
+                        selected = true,
+                        // Avoid unnecessary animations during active/held calls; pulse only on incoming ring
+                        pulsingDot = call.phase == ActiveCallPhase.RINGING_INCOMING,
+                        icon = Icons.Default.WifiCalling3,
+                    )
+                    RouteBadgePill(
+                        label = quality.tier.label,
+                        accentColor = qualityColor,
+                        selected = quality.tier != CallQualityTier.UNAVAILABLE,
+                        icon = Icons.Default.NetworkCheck,
+                        modifier = Modifier.testTag("incall_quality_badge"),
+                    )
+                }
                 Text(
                     text = when (call.phase) {
                         ActiveCallPhase.DIALING -> "DIALING"
@@ -159,18 +198,80 @@ fun InCallScreen(
                         text = call.statusDetail!!,
                         style = MaterialTheme.typography.bodySmall,
                         color = Color(0xFF94A3B8),
+                        textAlign = TextAlign.Center,
                     )
+                }
+
+                // Transfer status banner when REFER is active/completed/failed
+                AnimatedVisibility(visible = call.transferState != TransferState.IDLE && !call.transferStatusDetail.isNullOrBlank()) {
+                    val tColor = when (call.transferState) {
+                        TransferState.ACCEPTED -> ext.callActive
+                        TransferState.FAILED -> ext.callEnd
+                        else -> ext.callHold
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = tColor.copy(alpha = 0.16f),
+                        border = BorderStroke(1.dp, tColor.copy(alpha = 0.5f)),
+                    ) {
+                        Text(
+                            text = call.transferStatusDetail.orEmpty(),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color.White,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        )
+                    }
+                }
+
+                // Network Change Warning banner
+                AnimatedVisibility(visible = !networkWarning.isNullOrBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = ext.callHold.copy(alpha = 0.2f),
+                        border = BorderStroke(1.dp, ext.callHold.copy(alpha = 0.6f)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Warning,
+                                contentDescription = "Network warning",
+                                tint = ext.callHold,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = networkWarning.orEmpty(),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.White,
+                                modifier = Modifier.weight(1f),
+                            )
+                            IconButton(
+                                onClick = viewModel::clearNetworkWarning,
+                                modifier = Modifier.size(28.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Dismiss network warning",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
-            // Center Caller Identity + Real RTP Telemetry Chip
+            // Center Caller Identity + Real RTP & Quality Telemetry Chip
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 ContactAvatar(
                     name = call.remoteName?.ifBlank { call.remoteNumber } ?: call.remoteNumber,
-                    size = 96.dp,
+                    size = 90.dp,
                     accentColor = ext.sipAccent,
                 )
                 Text(
@@ -178,6 +279,8 @@ fun InCallScreen(
                     style = MaterialTheme.typography.headlineMedium,
                     color = Color.White,
                     textAlign = TextAlign.Center,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
                 )
                 if (!call.remoteName.isNullOrBlank()) {
                     Text(
@@ -185,6 +288,8 @@ fun InCallScreen(
                         fontFamily = JetBrainsMonoFamily,
                         fontSize = 14.sp,
                         color = Color(0xFF94A3B8),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
                 if (call.dtmfSent.isNotEmpty()) {
@@ -196,20 +301,34 @@ fun InCallScreen(
                     )
                 }
 
-                // Real measurable RTP telemetry (only shown when media session is active)
-                if (rtp.isMediaActive) {
+                // Real measurable RTP & signaling telemetry (never fabricated)
+                if (rtp.isMediaActive || call.signalingRttMs != null) {
                     Surface(
                         shape = RoundedCornerShape(14.dp),
                         color = Color(0x22FFFFFF),
                         border = BorderStroke(1.dp, Color(0x33FFFFFF)),
                     ) {
-                        val jitterText = rtp.jitterMs?.let { String.format(Locale.US, "%.1f ms", it) } ?: "—"
-                        Text(
-                            text = "${rtp.codec ?: "G.711"}  •  TX ${rtp.packetsSent} / RX ${rtp.packetsReceived}  •  Jitter $jitterText",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = Color(0xFFCBD5E1),
+                        val codecText = rtp.codec ?: "Unavailable"
+                        val rttText = quality.rttMs?.let { "${it}ms" } ?: "Unavailable"
+                        val jitterText = rtp.jitterMs?.let { String.format(Locale.US, "%.1fms", it) } ?: "Unavailable"
+                        val lossText = rtp.packetLossPercent?.let { String.format(Locale.US, "%.1f%%", it) } ?: "Unavailable"
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                        )
+                        ) {
+                            Text(
+                                text = "$codecText • ${quality.networkType} • RTT $rttText",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color(0xFFE2E8F0),
+                            )
+                            if (rtp.isMediaActive) {
+                                Text(
+                                    text = "TX ${rtp.packetsSent} / RX ${rtp.packetsReceived} • Jitter $jitterText • Loss $lossText",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color(0xFF94A3B8),
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -268,8 +387,9 @@ fun InCallScreen(
                     }
                 }
             } else {
+                val canMidCallSipControl = call.phase == ActiveCallPhase.CONNECTED || call.phase == ActiveCallPhase.HOLD
                 Column(
-                    verticalArrangement = Arrangement.spacedBy(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
@@ -311,6 +431,7 @@ fun InCallScreen(
                             icon = if (call.isOnHold) Icons.Default.PlayArrow else Icons.Default.Pause,
                             label = if (call.isOnHold) "Resume" else "Hold",
                             active = call.isOnHold,
+                            enabled = canMidCallSipControl,
                             onClick = viewModel::toggleHold,
                             testTag = "incall_hold_button",
                         )
@@ -321,33 +442,65 @@ fun InCallScreen(
                                 else -> Icons.Default.PhoneInTalk
                             },
                             label = call.audioRoute.label,
-                            active = call.audioRoute == AudioRoute.BLUETOOTH,
+                            active = call.audioRoute == AudioRoute.BLUETOOTH || call.audioRoute == AudioRoute.WIRED_HEADSET,
                             onClick = { showAudioSheet = true },
                             testTag = "incall_audio_route_button",
                         )
+                        InCallControlButton(
+                            icon = Icons.AutoMirrored.Filled.PhoneForwarded,
+                            label = "Transfer",
+                            active = call.transferState == TransferState.IN_PROGRESS,
+                            enabled = canMidCallSipControl,
+                            onClick = { showTransferDialog = true },
+                            testTag = "incall_transfer_button",
+                        )
                     }
 
-                    // End Call CTA
-                    Surface(
-                        onClick = {
-                            viewModel.endCall()
-                            onClose()
-                        },
-                        shape = CircleShape,
-                        color = ext.callEnd,
-                        modifier = Modifier
-                            .size(72.dp)
-                            .testTag("incall_end_button"),
+                    // Conference Bridge capability pill + End Call CTA
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.Default.CallEnd,
-                                contentDescription = "End call",
-                                tint = Color.White,
-                                modifier = Modifier.size(32.dp),
-                            )
+                        Spacer(Modifier.width(64.dp))
+
+                        Surface(
+                            onClick = {
+                                viewModel.endCall()
+                                onClose()
+                            },
+                            shape = CircleShape,
+                            color = ext.callEnd,
+                            modifier = Modifier
+                                .size(72.dp)
+                                .testTag("incall_end_button"),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Default.CallEnd,
+                                    contentDescription = "End call",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(32.dp),
+                                )
+                            }
                         }
+
+                        InCallControlButton(
+                            icon = Icons.Default.Groups,
+                            label = "Conference",
+                            active = false,
+                            enabled = canMidCallSipControl,
+                            onClick = { showConferenceDialog = true },
+                            testTag = "incall_conference_button",
+                        )
                     }
+
+                    Text(
+                        text = "SIP VoIP controls active in-app • Native SIM calls use Android Telecom UI",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color(0xFF64748B),
+                        textAlign = TextAlign.Center,
+                    )
                 }
             }
         }
@@ -365,7 +518,7 @@ fun InCallScreen(
                     .padding(horizontal = 20.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text("In-Call DTMF Keypad", style = MaterialTheme.typography.titleMedium)
+                Text("In-Call DTMF Keypad (RFC 4733 + SIP INFO)", style = MaterialTheme.typography.titleMedium)
                 val rows = listOf(
                     listOf("1", "2", "3"),
                     listOf("4", "5", "6"),
@@ -403,24 +556,65 @@ fun InCallScreen(
                     .padding(horizontal = 20.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text("Select Audio Route", style = MaterialTheme.typography.titleMedium)
-                call.availableAudioRoutes.forEach { route ->
-                    SoftphoneSurfaceCard(
-                        onClick = {
-                            viewModel.setAudioRoute(route)
-                            showAudioSheet = false
-                        },
-                        borderColor = if (call.audioRoute == route) MaterialTheme.colorScheme.primary else ext.cardBorder,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                Text("Select Audio Output Device", style = MaterialTheme.typography.titleMedium)
+                if (call.availableAudioDevices.isNotEmpty()) {
+                    call.availableAudioDevices.forEach { device ->
+                        SoftphoneSurfaceCard(
+                            onClick = {
+                                viewModel.setAudioRoute(device.route)
+                                showAudioSheet = false
+                            },
+                            borderColor = if (call.audioRoute == device.route) MaterialTheme.colorScheme.primary else ext.cardBorder,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("audio_device_${device.route.name.lowercase()}"),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(device.displayName, style = MaterialTheme.typography.titleSmall)
+                                    Text(
+                                        text = device.detail,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                if (call.audioRoute == device.route) {
+                                    Text(
+                                        "Active",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    call.availableAudioRoutes.forEach { route ->
+                        SoftphoneSurfaceCard(
+                            onClick = {
+                                viewModel.setAudioRoute(route)
+                                showAudioSheet = false
+                            },
+                            borderColor = if (call.audioRoute == route) MaterialTheme.colorScheme.primary else ext.cardBorder,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Text(route.label, style = MaterialTheme.typography.titleSmall)
-                            if (call.audioRoute == route) {
-                                Text("Active", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(route.label, style = MaterialTheme.typography.titleSmall)
+                                if (call.audioRoute == route) {
+                                    Text(
+                                        "Active",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                }
                             }
                         }
                     }
@@ -428,6 +622,99 @@ fun InCallScreen(
                 Spacer(Modifier.height(16.dp))
             }
         }
+    }
+
+    if (showTransferDialog) {
+        var target by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showTransferDialog = false },
+            title = { Text("SIP Blind Transfer (RFC 3515 REFER)") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Send an RFC 3515 SIP REFER request asking your SIP server/PBX to transfer this active call to another extension or SIP URI.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    OutlinedTextField(
+                        value = target,
+                        onValueChange = { target = it },
+                        label = { Text("Extension or SIP URI") },
+                        placeholder = { Text("e.g. 1002 or sip:alice@pbx.example.com") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("transfer_target_input"),
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.transferCall(target.trim())
+                        showTransferDialog = false
+                    },
+                    enabled = target.trim().isNotEmpty(),
+                    modifier = Modifier.testTag("confirm_transfer_button"),
+                ) {
+                    Text("Send REFER")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showTransferDialog = false }) { Text("Cancel") }
+            },
+        )
+    }
+
+    if (showConferenceDialog) {
+        var bridgeRoom by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showConferenceDialog = false },
+            title = { Text("SIP Conference Calling") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Local on-device multi-party SIP audio mixing is not supported by the pure-Kotlin single-dialog engine (requires native PJSIP NDK conference bridge).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = "If your SIP PBX provides a server-side conference room (e.g., Asterisk ConfBridge / FreeSWITCH), you can transfer this call to the conference extension via RFC 3515 REFER:",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    OutlinedTextField(
+                        value = bridgeRoom,
+                        onValueChange = { bridgeRoom = it },
+                        label = { Text("PBX Conference Room / URI (Optional)") },
+                        placeholder = { Text("e.g. 8000 or sip:conf@pbx.example.com") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                if (bridgeRoom.trim().isNotEmpty()) {
+                    Button(
+                        onClick = {
+                            viewModel.transferCall(bridgeRoom.trim())
+                            showConferenceDialog = false
+                        },
+                    ) {
+                        Text("Transfer to Bridge")
+                    }
+                } else {
+                    OutlinedButton(onClick = { showConferenceDialog = false }) {
+                        Text("Understood")
+                    }
+                }
+            },
+            dismissButton = {
+                if (bridgeRoom.trim().isNotEmpty()) {
+                    TextButton(onClick = { showConferenceDialog = false }) { Text("Cancel") }
+                }
+            },
+        )
     }
 }
 
@@ -438,6 +725,7 @@ private fun InCallControlButton(
     active: Boolean,
     onClick: () -> Unit,
     testTag: String,
+    enabled: Boolean = true,
 ) {
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -445,9 +733,14 @@ private fun InCallControlButton(
     ) {
         Surface(
             onClick = onClick,
+            enabled = enabled,
             shape = CircleShape,
-            color = if (active) Color.White else Color(0x26FFFFFF),
-            border = BorderStroke(1.dp, Color(0x3DFFFFFF)),
+            color = when {
+                !enabled -> Color(0x14FFFFFF)
+                active -> Color.White
+                else -> Color(0x26FFFFFF)
+            },
+            border = BorderStroke(1.dp, if (enabled) Color(0x3DFFFFFF) else Color(0x1AFFFFFF)),
             modifier = Modifier
                 .size(62.dp)
                 .testTag(testTag),
@@ -456,7 +749,11 @@ private fun InCallControlButton(
                 Icon(
                     imageVector = icon,
                     contentDescription = label,
-                    tint = if (active) Color.Black else Color.White,
+                    tint = when {
+                        !enabled -> Color(0xFF64748B)
+                        active -> Color.Black
+                        else -> Color.White
+                    },
                     modifier = Modifier.size(26.dp),
                 )
             }
@@ -464,7 +761,9 @@ private fun InCallControlButton(
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall,
-            color = Color(0xFFCBD5E1),
+            color = if (enabled) Color(0xFFCBD5E1) else Color(0xFF64748B),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
@@ -499,7 +798,12 @@ class IncomingCallActivity : ComponentActivity() {
         }
 
         val app = application as UniversalSoftphoneApp
-        val vm = InCallViewModel(app.container.sipEngine)
+        val vm = InCallViewModel(
+            sipEngine = app.container.sipEngine,
+            diagnosticsCollector = app.container.diagnosticsCollector,
+            postCallSummary = app.container.lastPostCallSummary,
+            onDismissPostCallSummary = app.container::dismissPostCallSummary,
+        )
 
         setContent {
             UniversalSoftphoneTheme {

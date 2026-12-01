@@ -28,14 +28,19 @@ class SoftphoneViewModelFactory(
         modelClass.isAssignableFrom(ContactsViewModel::class.java) -> ContactsViewModel(
             repository = container.repository,
             simDiscoveryManager = container.simDiscoveryManager,
+            callReminderScheduler = container.callReminderScheduler,
         ) as T
 
         modelClass.isAssignableFrom(RecentsViewModel::class.java) -> RecentsViewModel(
             repository = container.repository,
+            callReminderScheduler = container.callReminderScheduler,
         ) as T
 
         modelClass.isAssignableFrom(InCallViewModel::class.java) -> InCallViewModel(
             sipEngine = container.sipEngine,
+            diagnosticsCollector = container.diagnosticsCollector,
+            postCallSummary = container.lastPostCallSummary,
+            onDismissPostCallSummary = container::dismissPostCallSummary,
         ) as T
 
         modelClass.isAssignableFrom(SettingsViewModel::class.java) -> SettingsViewModel(
@@ -46,6 +51,14 @@ class SoftphoneViewModelFactory(
             simDiscoveryManager = container.simDiscoveryManager,
             sipEngine = container.sipEngine,
             diagnosticsCollector = container.diagnosticsCollector,
+            encryptedBackupManager = container.encryptedBackupManager,
+            crashGuardManager = container.crashGuardManager,
+            billingManager = container.billingManager,
+        ) as T
+
+        modelClass.isAssignableFrom(com.example.billing.SubscriptionViewModel::class.java) -> com.example.billing.SubscriptionViewModel(
+            billingManager = container.billingManager,
+            credentialStore = container.credentialStore,
         ) as T
 
         else -> throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")

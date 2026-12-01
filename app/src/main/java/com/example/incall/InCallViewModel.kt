@@ -5,7 +5,11 @@ import androidx.lifecycle.viewModelScope
 import com.example.core.model.ActiveCallPhase
 import com.example.core.model.ActiveCallState
 import com.example.core.model.AudioRoute
+import com.example.core.model.CallQualitySnapshot
+import com.example.core.model.PostCallQualitySummary
 import com.example.core.model.RtpStatsSnapshot
+import com.example.core.quality.CallQualityCalculator
+import com.example.settings.NetworkDiagnosticsCollector
 import com.example.sip.SipEngine
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -16,16 +20,25 @@ import kotlinx.coroutines.launch
 
 class InCallViewModel(
     private val sipEngine: SipEngine,
+    private val diagnosticsCollector: NetworkDiagnosticsCollector,
+    val postCallSummary: StateFlow<PostCallQualitySummary?>,
+    private val onDismissPostCallSummary: () -> Unit,
 ) : ViewModel() {
 
     val activeCall: StateFlow<ActiveCallState> = sipEngine.activeCall
     val rtpStats: StateFlow<RtpStatsSnapshot> = sipEngine.rtpStats
+    val networkChangeWarning: StateFlow<String?> = sipEngine.networkChangeWarning
 
     private val _elapsedSeconds = MutableStateFlow(0L)
     val elapsedSeconds: StateFlow<Long> = _elapsedSeconds.asStateFlow()
 
+    private val _liveQuality = MutableStateFlow(CallQualitySnapshot())
+    val liveQuality: StateFlow<CallQualitySnapshot> = _liveQuality.asStateFlow()
+
     init {
+        // Lightweight 1-second timer tick; only captures network diagnostics every 2s while a call is active
         viewModelScope.launch {
+            var tick = 0
             while (isActive) {
                 val state = activeCall.value
                 val connectedAt = state.connectedAtMillis
@@ -36,6 +49,19 @@ class InCallViewModel(
                 } else {
                     0L
                 }
+
+                if (state.isActive && tick % 2 == 0) {
+                    val diag = diagnosticsCollector.captureSnapshot(sipEngine.stunMappedAddress.value)
+                    _liveQuality.value = CallQualityCalculator.buildLiveSnapshot(
+                        activeCall = state,
+                        rtpStats = rtpStats.value,
+                        sipRegState = sipEngine.registrationState.value,
+                        diagnostics = diag,
+                        networkChangeWarning = sipEngine.networkChangeWarning.value,
+                        defaultRouteLabel = state.routeLabel,
+                    )
+                }
+                tick++
                 delay(1000L)
             }
         }
@@ -48,4 +74,7 @@ class InCallViewModel(
     fun toggleHold() = sipEngine.toggleHold()
     fun setAudioRoute(route: AudioRoute) = sipEngine.setAudioRoute(route)
     fun sendDtmf(digit: Char) = sipEngine.sendDtmf(digit)
+    fun transferCall(targetNumberOrUri: String) = sipEngine.transferCall(targetNumberOrUri)
+    fun clearNetworkWarning() = sipEngine.clearNetworkChangeWarning()
+    fun dismissPostCallSummary() = onDismissPostCallSummary()
 }

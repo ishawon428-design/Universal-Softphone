@@ -3,6 +3,7 @@ package com.example.dialer
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.core.data.CallRecordEntity
+import com.example.core.data.ContactEndpoint
 import com.example.core.data.ContactEntity
 import com.example.core.data.SoftphoneRepository
 import com.example.core.model.CallDirection
@@ -28,7 +29,6 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -39,21 +39,29 @@ data class PendingDialRequest(
     val selectedSim: SimSubscriptionInfo? = null,
 )
 
+data class NumberSelectionPrompt(
+    val contact: ContactEntity,
+    val endpoints: List<ContactEndpoint>,
+)
+
 data class DialerUiState(
     val input: String = "",
     val formattedPreview: String = "",
     val isSipUriMode: Boolean = false,
     val selectedOverrideRoute: CallRoute? = null,
     val t9Matches: List<ContactEntity> = emptyList(),
+    val recentContacts: List<ContactEntity> = emptyList(),
     val speedDialMap: Map<Int, ContactEntity> = emptyMap(),
     val searchHistory: List<String> = emptyList(),
     val activeSims: List<SimSubscriptionInfo> = emptyList(),
     val simPermissionRequired: Boolean = false,
     val sipConfig: SipAccountConfig = SipAccountConfig(),
+    val savedSipAccounts: List<SipAccountConfig> = emptyList(),
     val sipRegState: SipRegistrationState = SipRegistrationState.Unconfigured,
     val preferences: SoftphonePreferences = SoftphonePreferences(),
     val routePrompt: RouteDecision.PromptUserRoute? = null,
     val sipFallbackPrompt: RouteDecision.ConfirmSipFallback? = null,
+    val numberSelectionPrompt: NumberSelectionPrompt? = null,
 )
 
 sealed interface DialerEvent {
@@ -77,31 +85,41 @@ class DialerViewModel(
     private val _selectedOverrideRoute = MutableStateFlow<CallRoute?>(null)
     private val _routePrompt = MutableStateFlow<RouteDecision.PromptUserRoute?>(null)
     private val _sipFallbackPrompt = MutableStateFlow<RouteDecision.ConfirmSipFallback?>(null)
+    private val _numberSelectionPrompt = MutableStateFlow<NumberSelectionPrompt?>(null)
 
-    private val _events = MutableSharedFlow<DialerEvent>(extraBufferCapacity = 8)
+    private val _events = MutableSharedFlow<DialerEvent>(extraBufferCapacity = 16)
     val events: SharedFlow<DialerEvent> = _events.asSharedFlow()
+
+    private val contactDataFlow = combine(
+        repository.contactsFlow,
+        repository.callRecordsFlow,
+        preferencesStore.searchHistoryFlow,
+    ) { contacts, records, history ->
+        Triple(contacts, records, history)
+    }
 
     private val baseFlow = combine(
         _input,
         _isSipUriMode,
         _selectedOverrideRoute,
-        repository.contactsFlow,
-        preferencesStore.searchHistoryFlow,
-    ) { input, sipMode, overrideRoute, contacts, history ->
+        contactDataFlow,
+    ) { input, sipMode, overrideRoute, (contacts, records, history) ->
         val matches = if (input.isNotBlank()) T9Matcher.filterContacts(contacts, input).take(6) else emptyList()
         val speedDials = contacts.mapNotNull { c -> c.speedDialSlot?.let { it to c } }.toMap()
-        BaseDialerSlice(input, sipMode, overrideRoute, matches, speedDials, history)
+        val recentContacts = resolveRecentContacts(contacts, records)
+        BaseDialerSlice(input, sipMode, overrideRoute, matches, recentContacts, speedDials, history)
     }
 
     private val routesFlow = combine(
         simDiscoveryManager.state,
         repository.sipAccountFlow,
+        repository.sipAccountsFlow,
         sipEngine.registrationState,
         preferencesStore.preferencesFlow,
-    ) { simState, sipCfg, sipReg, prefs ->
+    ) { simState, sipCfg, allSips, sipReg, prefs ->
         val sims = (simState as? SimDiscoveryState.Ready)?.subscriptions.orEmpty()
         val permReq = simState is SimDiscoveryState.PermissionRequired
-        RoutesSlice(sims, permReq, sipCfg, sipReg, prefs)
+        RoutesSlice(sims, permReq, sipCfg, allSips, sipReg, prefs)
     }
 
     val uiState: StateFlow<DialerUiState> = combine(
@@ -109,22 +127,26 @@ class DialerViewModel(
         routesFlow,
         _routePrompt,
         _sipFallbackPrompt,
-    ) { base, routes, routePrompt, fallbackPrompt ->
+        _numberSelectionPrompt,
+    ) { base, routes, routePrompt, fallbackPrompt, numberPrompt ->
         DialerUiState(
             input = base.input,
             formattedPreview = PhoneNumberFormatter.formatInternationalDisplay(base.input),
             isSipUriMode = base.sipMode,
             selectedOverrideRoute = base.overrideRoute,
             t9Matches = base.matches,
+            recentContacts = base.recentContacts,
             speedDialMap = base.speedDials,
             searchHistory = base.history,
             activeSims = routes.sims,
             simPermissionRequired = routes.permReq,
             sipConfig = routes.sipCfg,
+            savedSipAccounts = routes.allSips,
             sipRegState = routes.sipReg,
             preferences = routes.prefs,
             routePrompt = routePrompt,
             sipFallbackPrompt = fallbackPrompt,
+            numberSelectionPrompt = numberPrompt,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -171,11 +193,73 @@ class DialerViewModel(
                 _events.emit(DialerEvent.ShowMessage("Speed dial #$slot is unassigned. Assign in Contacts."))
                 return@launch
             }
-            val dest = contact.phoneNumber.ifBlank { contact.sipUri }
-            if (dest.isNotBlank()) {
-                _input.value = dest
-                initiateCall(dest, contact)
-            }
+            initiateCallForContact(contact)
+        }
+    }
+
+    /**
+     * Unified shared calling entry point for Contacts, Favorites, T9 Search, Speed Dial, and Contact Details.
+     * Supports multiple phone numbers & SIP URIs, shows a selection dialog when multiple numbers exist,
+     * respects per-contact SIP/SIM route preferences, and reports clear errors if no number is saved.
+     */
+    fun initiateCallForContact(
+        contact: ContactEntity,
+        explicitRoute: CallRoute? = null,
+    ) {
+        val endpoints = contact.allCallableEndpoints()
+        if (endpoints.isEmpty()) {
+            _events.tryEmit(
+                DialerEvent.ShowMessage("No phone number or SIP address saved for ${contact.name}.")
+            )
+            return
+        }
+
+        // If contact explicitly prefers SIP and has a single SIP URI, dial via SIP preference directly
+        val sipEndpoints = endpoints.filter { it.isSip }
+        val phoneEndpoints = endpoints.filter { !it.isSip }
+        if (explicitRoute == null && contact.preferredRouteType == RouteType.SIP.name && sipEndpoints.size == 1) {
+            initiateCall(rawDestination = sipEndpoints.first().address, contact = contact)
+            return
+        }
+
+        // If contact explicitly prefers SIM and has a single phone number, dial via SIM preference directly
+        if (explicitRoute == null && contact.preferredRouteType == RouteType.SIM.name && phoneEndpoints.size == 1) {
+            initiateCall(rawDestination = phoneEndpoints.first().address, contact = contact)
+            return
+        }
+
+        // Multiple phone numbers (or phone + SIP with no locked route) -> show number-selection dialog
+        if (endpoints.size > 1) {
+            _numberSelectionPrompt.value = NumberSelectionPrompt(contact = contact, endpoints = endpoints)
+            return
+        }
+
+        initiateCall(
+            rawDestination = endpoints.first().address,
+            contact = contact,
+            explicitRoute = explicitRoute,
+        )
+    }
+
+    fun selectContactEndpointToCall(contact: ContactEntity, endpoint: ContactEndpoint) {
+        _numberSelectionPrompt.value = null
+        initiateCall(rawDestination = endpoint.address, contact = contact)
+    }
+
+    /**
+     * Unified callback entry point for Recents & Contact Call History.
+     * Validates the number, resolves contact route preferences, and routes cleanly through SmartCallRouter.
+     */
+    fun initiateCallbackForRecord(record: CallRecordEntity) {
+        val target = record.number.trim()
+        if (target.isEmpty()) {
+            _events.tryEmit(DialerEvent.ShowMessage("Cannot call back: phone number is unavailable."))
+            return
+        }
+        viewModelScope.launch {
+            val matchedContact = repository.findContactForAddress(target)
+            _input.value = target
+            initiateCall(rawDestination = target, contact = matchedContact, explicitRoute = null)
         }
     }
 
@@ -187,6 +271,13 @@ class DialerViewModel(
         val trimmed = rawDestination.trim()
         if (trimmed.isEmpty()) {
             _events.tryEmit(DialerEvent.ShowMessage("Enter a phone number or SIP URI to dial."))
+            return
+        }
+
+        val isSipDest = PhoneNumberFormatter.isSipUri(trimmed)
+        val dialablePhone = PhoneNumberFormatter.stripToDialablePhone(trimmed)
+        if (!isSipDest && dialablePhone.none { it.isDigit() }) {
+            _events.tryEmit(DialerEvent.ShowMessage("Invalid phone number or SIP URI: \"$trimmed\"."))
             return
         }
 
@@ -204,6 +295,7 @@ class DialerViewModel(
                 sipRegState = state.sipRegState,
                 contact = resolvedContact,
                 explicitOverrideRoute = explicitRoute,
+                savedSipAccounts = state.savedSipAccounts,
             )
 
             when (decision) {
@@ -249,12 +341,23 @@ class DialerViewModel(
     }
 
     fun retrySipRegistrationFromFallback() {
+        val requiredAccountId = _sipFallbackPrompt.value?.requiredSipAccountId
         _sipFallbackPrompt.value = null
         viewModelScope.launch {
-            val (cfg, pwd) = repository.getSipAccountWithPassword()
+            val pair = if (requiredAccountId != null) {
+                sipEngine.unregister()
+                repository.setActiveSipAccount(requiredAccountId)
+            } else {
+                repository.getSipAccountWithPassword()
+            }
+            if (pair == null) {
+                _events.emit(DialerEvent.ShowMessage("Preferred SIP profile not found. Check Settings."))
+                return@launch
+            }
+            val (cfg, pwd) = pair
             if (cfg.isConfigured && !pwd.isNullOrEmpty()) {
-                sipEngine.register(cfg, pwd)
-                _events.emit(DialerEvent.ShowMessage("Retrying SIP registration with ${cfg.domain}..."))
+                sipEngine.register(cfg.copy(enabled = true), pwd)
+                _events.emit(DialerEvent.ShowMessage("Registering '${cfg.effectiveProfileName}' (${cfg.domain})..."))
             } else {
                 _events.emit(DialerEvent.ShowMessage("Configure SIP credentials in Settings first."))
             }
@@ -264,6 +367,7 @@ class DialerViewModel(
     fun dismissPrompts() {
         _routePrompt.value = null
         _sipFallbackPrompt.value = null
+        _numberSelectionPrompt.value = null
     }
 
     fun onCallPhonePermissionGranted(pending: PendingDialRequest) {
@@ -331,11 +435,38 @@ class DialerViewModel(
         }
     }
 
+    private fun resolveRecentContacts(
+        contacts: List<ContactEntity>,
+        records: List<CallRecordEntity>,
+    ): List<ContactEntity> {
+        if (contacts.isEmpty() || records.isEmpty()) return emptyList()
+        val result = mutableListOf<ContactEntity>()
+        val seenIds = mutableSetOf<Long>()
+        for (rec in records) {
+            val recDigits = rec.number.filter(Char::isDigit)
+            val match = contacts.firstOrNull { c ->
+                c.id !in seenIds && (
+                    (c.sipUri.isNotBlank() && c.sipUri.equals(rec.number, ignoreCase = true)) ||
+                        (recDigits.length >= 4 && c.phoneNumber.filter(Char::isDigit).let { cd ->
+                            cd.length >= 4 && (cd.endsWith(recDigits) || recDigits.endsWith(cd))
+                        })
+                    )
+            }
+            if (match != null) {
+                result.add(match)
+                seenIds.add(match.id)
+                if (result.size >= 6) break
+            }
+        }
+        return result
+    }
+
     private data class BaseDialerSlice(
         val input: String,
         val sipMode: Boolean,
         val overrideRoute: CallRoute?,
         val matches: List<ContactEntity>,
+        val recentContacts: List<ContactEntity>,
         val speedDials: Map<Int, ContactEntity>,
         val history: List<String>,
     )
@@ -344,6 +475,7 @@ class DialerViewModel(
         val sims: List<SimSubscriptionInfo>,
         val permReq: Boolean,
         val sipCfg: SipAccountConfig,
+        val allSips: List<SipAccountConfig>,
         val sipReg: SipRegistrationState,
         val prefs: SoftphonePreferences,
     )

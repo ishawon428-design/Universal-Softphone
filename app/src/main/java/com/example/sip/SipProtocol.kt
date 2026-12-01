@@ -269,6 +269,39 @@ object SipProtocol {
     fun extractTag(headerValue: String): String? =
         Regex("tag=([^;\\s]+)", RegexOption.IGNORE_CASE).find(headerValue)?.groupValues?.get(1)
 
+    /**
+     * Builds an RFC 3515 in-dialog SIP REFER request for genuine blind call transfer.
+     */
+    fun buildReferRequest(
+        requestUri: String,
+        transportToken: String,
+        contactHost: String,
+        contactPort: Int,
+        localAor: String,
+        localTag: String,
+        remoteUri: String,
+        remoteTag: String?,
+        callId: String,
+        cseq: Int,
+        referToUri: String,
+    ): String {
+        val toLine = if (remoteTag != null) "<$remoteUri>;tag=$remoteTag" else "<$remoteUri>"
+        return buildString {
+            append("REFER $requestUri SIP/2.0\r\n")
+            append("Via: SIP/2.0/$transportToken $contactHost:$contactPort;branch=${newBranch()};rport\r\n")
+            append("Max-Forwards: 70\r\n")
+            append("From: <$localAor>;tag=$localTag\r\n")
+            append("To: $toLine\r\n")
+            append("Call-ID: $callId\r\n")
+            append("CSeq: $cseq REFER\r\n")
+            append("Contact: <$localAor;transport=${transportToken.lowercase()}>\r\n")
+            append("Refer-To: <$referToUri>\r\n")
+            append("Referred-By: <$localAor>\r\n")
+            append("User-Agent: $USER_AGENT\r\n")
+            append("Content-Length: 0\r\n\r\n")
+        }
+    }
+
     private fun hashHex(algorithm: String, input: String): String {
         val digest = MessageDigest.getInstance(algorithm).digest(input.toByteArray(Charsets.UTF_8))
         return digest.joinToString("") { "%02x".format(it) }

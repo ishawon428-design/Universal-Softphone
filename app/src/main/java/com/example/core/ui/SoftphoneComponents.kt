@@ -364,12 +364,16 @@ fun SectionHeader(
                     text = title,
                     style = MaterialTheme.typography.titleMedium,
                     color = MaterialTheme.colorScheme.onBackground,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
                 )
                 if (!subtitle.isNullOrBlank()) {
                     Text(
                         text = subtitle,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
@@ -391,7 +395,7 @@ fun SignalHeroBanner(
     Surface(
         modifier = modifier
             .fillMaxWidth()
-            .height(132.dp),
+            .height(136.dp),
         shape = RoundedCornerShape(22.dp),
         border = BorderStroke(1.dp, LocalSoftphoneColors.current.cardBorder),
     ) {
@@ -430,6 +434,8 @@ fun SignalHeroBanner(
                             text = badge,
                             style = MaterialTheme.typography.labelMedium,
                             color = Color(0xFF7AF5DB),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                         )
                     }
@@ -439,6 +445,8 @@ fun SignalHeroBanner(
                         text = title,
                         style = MaterialTheme.typography.titleLarge,
                         color = Color.White,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                     Spacer(Modifier.height(2.dp))
                     Text(

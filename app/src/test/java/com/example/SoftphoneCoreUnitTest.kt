@@ -1,8 +1,19 @@
 package com.example
 
+import com.example.billing.DistributionChannel
+import com.example.billing.EditionTier
+import com.example.billing.LicenseEntitlement
+import com.example.billing.LicenseValidationUtils
+import com.example.billing.NetworkLicenseVerifier
+import com.example.billing.PaymentVerificationResult
+import com.example.billing.PlanType
+import com.example.billing.PremiumFeature
+import com.example.billing.SubscriptionStatus
+import com.example.contacts.ContactDuplicateDetector
 import com.example.contacts.ContactPortability
 import com.example.core.data.CallRecordEntity
 import com.example.core.data.ContactEntity
+import com.example.core.model.CallQualityTier
 import com.example.core.model.CallRoute
 import com.example.core.model.RouteType
 import com.example.core.model.RoutingMode
@@ -10,13 +21,22 @@ import com.example.core.model.SimSubscriptionInfo
 import com.example.core.model.SipAccountConfig
 import com.example.core.model.SipRegistrationState
 import com.example.core.model.SipTransport
+import com.example.core.quality.CallQualityCalculator
+import com.example.core.security.CrashGuardManager
 import com.example.core.security.LogRedactor
+import com.example.core.security.SensitiveDataMasker
 import com.example.dialer.T9Matcher
 import com.example.routing.PhoneNumberFormatter
 import com.example.routing.RouteDecision
 import com.example.routing.SmartCallRouter
+import com.example.sip.EventDeduplicator
 import com.example.sip.G711Codec
+import com.example.sip.LongCallRtpTracker
+import com.example.sip.NetworkSwitchDebouncer
+import com.example.sip.SipErrorExplainer
 import com.example.sip.SipProtocol
+import com.example.sip.SipReconnectPolicy
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -57,11 +77,26 @@ class SoftphoneCoreUnitTest {
     )
 
     private val configuredSip = SipAccountConfig(
+        id = 1,
+        profileLabel = "Office PBX",
         username = "1001",
         domain = "pbx.example.com",
         port = 5061,
         transport = SipTransport.TLS,
         enabled = true,
+        isActive = true,
+        hasStoredPassword = true,
+    )
+
+    private val secondarySip = SipAccountConfig(
+        id = 2,
+        profileLabel = "Home VoIP",
+        username = "2002",
+        domain = "home.example.com",
+        port = 5060,
+        transport = SipTransport.UDP,
+        enabled = true,
+        isActive = false,
         hasStoredPassword = true,
     )
 
@@ -109,6 +144,7 @@ class SoftphoneCoreUnitTest {
                 transport = SipTransport.TLS,
                 expiresSeconds = 300,
                 registeredAtMillis = 1000L,
+                accountId = 1,
             ),
         )
         assertTrue(registeredDecision is RouteDecision.DirectRoute)
@@ -141,6 +177,59 @@ class SoftphoneCoreUnitTest {
     }
 
     @Test
+    fun contactSpecificPreferredSipAccountRequiresMatchingActiveProfile() {
+        val contact = ContactEntity(
+            id = 9,
+            name = "Home Desk",
+            phoneNumber = "+15558880000",
+            preferredRouteType = RouteType.SIP.name,
+            preferredSipAccountId = 2,
+        )
+        // Active SIP is profile #1, contact prefers profile #2 -> prompts confirmation instead of silent wrong account
+        val mismatchDecision = router.resolveRoute(
+            rawDestination = "+15558880000",
+            routingMode = RoutingMode.SIM_PREFERRED,
+            defaultSimSubId = 1,
+            activeSims = listOf(testSim1),
+            sipConfig = configuredSip,
+            sipRegState = SipRegistrationState.Registered(
+                uri = configuredSip.sipUri,
+                transport = SipTransport.TLS,
+                expiresSeconds = 300,
+                registeredAtMillis = 1000L,
+                accountId = 1,
+            ),
+            contact = contact,
+            savedSipAccounts = listOf(configuredSip, secondarySip),
+        )
+        assertTrue(mismatchDecision is RouteDecision.ConfirmSipFallback)
+        val fallback = mismatchDecision as RouteDecision.ConfirmSipFallback
+        assertEquals(2, fallback.requiredSipAccountId)
+        assertTrue(fallback.sipErrorReason.contains("Home VoIP"))
+
+        // When profile #2 is active and registered -> routes directly via SIP #2
+        val matchDecision = router.resolveRoute(
+            rawDestination = "+15558880000",
+            routingMode = RoutingMode.SIM_PREFERRED,
+            defaultSimSubId = 1,
+            activeSims = listOf(testSim1),
+            sipConfig = secondarySip.copy(isActive = true),
+            sipRegState = SipRegistrationState.Registered(
+                uri = secondarySip.sipUri,
+                transport = SipTransport.UDP,
+                expiresSeconds = 300,
+                registeredAtMillis = 1000L,
+                accountId = 2,
+            ),
+            contact = contact,
+            savedSipAccounts = listOf(configuredSip, secondarySip),
+        )
+        assertTrue(matchDecision is RouteDecision.DirectRoute)
+        val sipRoute = (matchDecision as RouteDecision.DirectRoute).route as CallRoute.SipRoute
+        assertEquals(2, sipRoute.accountId)
+    }
+
+    @Test
     fun sipProtocolParsesChallengeAndComputesDigestAuth() {
         val raw401 = "SIP/2.0 401 Unauthorized\r\n" +
             "Via: SIP/2.0/TLS 192.168.1.5:5061;branch=z9hG4bK-abc\r\n" +
@@ -170,6 +259,116 @@ class SoftphoneCoreUnitTest {
         assertTrue(headerVal.contains("username=\"1001\""))
         assertTrue(headerVal.contains("response=\""))
         assertFalse(headerVal.contains("super-secret-password"))
+    }
+
+    @Test
+    fun sipProtocolBuildsValidRfc3515ReferRequest() {
+        val refer = SipProtocol.buildReferRequest(
+            requestUri = "sip:1002@pbx.example.com",
+            transportToken = "TLS",
+            contactHost = "198.51.100.5",
+            contactPort = 5061,
+            localAor = "sip:1001@pbx.example.com",
+            localTag = "tag-local",
+            remoteUri = "sip:1002@pbx.example.com",
+            remoteTag = "tag-remote",
+            callId = "call-refer-1@pbx.example.com",
+            cseq = 3,
+            referToUri = "sip:1003@pbx.example.com",
+        )
+        assertTrue(refer.startsWith("REFER sip:1002@pbx.example.com SIP/2.0"))
+        assertTrue(refer.contains("CSeq: 3 REFER"))
+        assertTrue(refer.contains("Refer-To: <sip:1003@pbx.example.com>"))
+        assertTrue(refer.contains("Referred-By: <sip:1001@pbx.example.com>"))
+        assertTrue(refer.contains("To: <sip:1002@pbx.example.com>;tag=tag-remote"))
+    }
+
+    @Test
+    fun sipErrorExplainerCoversRfcCodesAndTransportErrors() {
+        val authErr = SipErrorExplainer.explain(401, "Unauthorized")
+        assertTrue(authErr.title.contains("401"))
+        assertTrue(authErr.recoveryHint.contains("password", ignoreCase = true))
+
+        val referErr = SipErrorExplainer.explain(405, "Method Not Allowed")
+        assertTrue(referErr.explanation.contains("REFER", ignoreCase = true))
+
+        val tlsErr = SipErrorExplainer.explain(null, "SSLHandshakeException: hostname mismatch")
+        assertTrue(tlsErr.title.contains("TLS", ignoreCase = true))
+    }
+
+    @Test
+    fun callQualityCalculatorClassifiesAllTiersAndNeverFabricatesUnavailableMetrics() {
+        val (unavailableTier, _) = CallQualityCalculator.evaluateTier(
+            isConnected = true,
+            rttMs = null,
+            jitterMs = null,
+            packetLossPercent = null,
+            signalLevelBars = null,
+        )
+        assertEquals(CallQualityTier.UNAVAILABLE, unavailableTier)
+
+        val (excellentTier, _) = CallQualityCalculator.evaluateTier(
+            isConnected = true,
+            rttMs = 65L,
+            jitterMs = 6.2,
+            packetLossPercent = 0.2,
+            signalLevelBars = 4,
+        )
+        assertEquals(CallQualityTier.EXCELLENT, excellentTier)
+
+        val (goodTier, _) = CallQualityCalculator.evaluateTier(
+            isConnected = true,
+            rttMs = 190L,
+            jitterMs = 18.0,
+            packetLossPercent = 1.4,
+            signalLevelBars = 3,
+        )
+        assertEquals(CallQualityTier.GOOD, goodTier)
+
+        val (fairTier, fairReason) = CallQualityCalculator.evaluateTier(
+            isConnected = true,
+            rttMs = 310L,
+            jitterMs = 35.0,
+            packetLossPercent = 3.5,
+            signalLevelBars = 2,
+        )
+        assertEquals(CallQualityTier.FAIR, fairTier)
+        assertTrue(fairReason.contains("RTT"))
+
+        val (poorTier, _) = CallQualityCalculator.evaluateTier(
+            isConnected = true,
+            rttMs = 520L,
+            jitterMs = 80.0,
+            packetLossPercent = 9.0,
+            signalLevelBars = 1,
+        )
+        assertEquals(CallQualityTier.POOR, poorTier)
+
+        val (offlineTier, _) = CallQualityCalculator.evaluateTier(
+            isConnected = false,
+            rttMs = 30L,
+            jitterMs = 2.0,
+            packetLossPercent = 0.0,
+            signalLevelBars = 4,
+        )
+        assertEquals(CallQualityTier.POOR, offlineTier)
+    }
+
+    @Test
+    fun duplicateContactDetectorFindsPhoneSipAndNameDuplicatesDeterministically() {
+        val contacts = listOf(
+            ContactEntity(id = 1, name = "Alice Primary", phoneNumber = "+1 (555) 123-4567", isFavorite = true),
+            ContactEntity(id = 2, name = "Alice Copy", phoneNumber = "5551234567"),
+            ContactEntity(id = 3, name = "Bob SIP 1", sipUri = "sip:bob@pbx.example.com"),
+            ContactEntity(id = 4, name = "Bob SIP 2", sipUri = "BOB@pbx.example.com"),
+            ContactEntity(id = 5, name = "Charlie Unique", phoneNumber = "+15559998888"),
+        )
+        val clusters = ContactDuplicateDetector.findDuplicateClusters(contacts)
+        assertEquals(2, clusters.size)
+        val phoneCluster = clusters.first { it.primary.id == 1L }
+        assertEquals(listOf(2L), phoneCluster.duplicates.map { it.id })
+        val sipCluster = clusters.first { it.primary.id == 3L }
+        assertEquals(listOf(4L), sipCluster.duplicates.map { it.id })
     }
 
     @Test
@@ -234,5 +433,130 @@ class SoftphoneCoreUnitTest {
         )
         assertTrue(csv.contains("Timestamp,Name,Number"))
         assertTrue(csv.contains("\"Jane Doe\""))
+    }
+
+    @Test
+    fun crashReportRedactionAndSensitiveMaskingProtectCredentials() {
+        val rawCrash = "RuntimeException: SIP fail Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.secret\n" +
+            "sip:alice:SuperSecret99@pbx.example.com\n" +
+            "X-License-Key: UNIP-ABCD-1234-9999\n" +
+            "passphrase=BackupPass2026!"
+        val sanitized = LogRedactor.redactErrorReport(rawCrash)
+        assertFalse(sanitized.contains("eyJhbGciOiJIUzI1NiJ9"))
+        assertFalse(sanitized.contains("SuperSecret99"))
+        assertFalse(sanitized.contains("UNIP-ABCD-1234-9999"))
+        assertFalse(sanitized.contains("BackupPass2026!"))
+        assertTrue(sanitized.contains("[REDACTED]"))
+
+        val entry = CrashGuardManager.sanitizeThrowable(
+            threadName = "sip-io",
+            throwable = IllegalStateException("Auth failed token=topsecret_abc123"),
+        )
+        assertFalse(entry.redactedMessage.contains("topsecret_abc123"))
+        assertFalse(entry.redactedStackPreview.contains("topsecret_abc123"))
+
+        assertEquals("sip:al•••@pbx.example.com", SensitiveDataMasker.maskPhoneOrSip("sip:alice123@pbx.example.com"))
+        assertEquals("+••••6789", SensitiveDataMasker.maskPhoneOrSip("+15551236789"))
+        assertEquals("203.0.•••.•••:5061", SensitiveDataMasker.maskIpAddress("203.0.113.42:5061"))
+    }
+
+    @Test
+    fun commercialEntitlementAlwaysKeepsEssentialCallingFreeAndHandlesExpiryGracePeriod() {
+        val now = 1_750_000_000_000L
+        val freeEntitlement = LicenseEntitlement()
+        assertTrue(freeEntitlement.hasFeatureAccess(PremiumFeature.ESSENTIAL_CALLING, now))
+        assertFalse(freeEntitlement.hasFeatureAccess(PremiumFeature.COMPANY_BRANDING, now))
+        assertEquals(SubscriptionStatus.FREE_TIER, freeEntitlement.effectiveStatus(now))
+
+        val activePremium = LicenseEntitlement(
+            edition = EditionTier.PREMIUM,
+            planType = PlanType.ANNUAL_SUBSCRIPTION,
+            status = SubscriptionStatus.ACTIVE,
+            expiresAtMillis = now + 86_400_000L,
+        )
+        assertEquals(SubscriptionStatus.ACTIVE, activePremium.effectiveStatus(now))
+        assertTrue(activePremium.hasFeatureAccess(PremiumFeature.COMPANY_BRANDING, now))
+        assertTrue(activePremium.hasFeatureAccess(PremiumFeature.ESSENTIAL_CALLING, now))
+
+        // Within 3-day grace window after expiry
+        val inGrace = activePremium.copy(expiresAtMillis = now - 86_400_000L)
+        assertEquals(SubscriptionStatus.GRACE_PERIOD, inGrace.effectiveStatus(now))
+        assertTrue(inGrace.hasFeatureAccess(PremiumFeature.COMPANY_BRANDING, now))
+
+        // Beyond 3-day grace window -> expired, premium locked, essential calling STILL unlocked
+        val expired = activePremium.copy(expiresAtMillis = now - (5L * 86_400_000L))
+        assertEquals(SubscriptionStatus.EXPIRED, expired.effectiveStatus(now))
+        assertFalse(expired.hasFeatureAccess(PremiumFeature.COMPANY_BRANDING, now))
+        assertTrue(expired.hasFeatureAccess(PremiumFeature.ESSENTIAL_CALLING, now))
+    }
+
+    @Test
+    fun licenseValidationEnforcesHttpsBlocksSsrfAndVerifiesHmac() = runTest {
+        assertTrue(LicenseValidationUtils.isValidLicenseKeySyntax("UNIP-ABCD-1234-WXYZ"))
+        assertFalse(LicenseValidationUtils.isValidLicenseKeySyntax("bad-key"))
+        assertEquals("UNIP-••••-••••-WXYZ", LicenseValidationUtils.maskLicenseKey("UNIP-ABCD-1234-WXYZ"))
+
+        // HTTPS-only and SSRF protection
+        assertTrue(LicenseValidationUtils.validateVerificationEndpoint("http://licensing.example.com/verify").isFailure)
+        assertTrue(LicenseValidationUtils.validateVerificationEndpoint("https://localhost/verify").isFailure)
+        assertTrue(LicenseValidationUtils.validateVerificationEndpoint("https://127.0.0.1/verify").isFailure)
+        assertTrue(LicenseValidationUtils.validateVerificationEndpoint("https://192.168.1.5/verify").isFailure)
+        assertTrue(LicenseValidationUtils.validateVerificationEndpoint("https://10.0.0.1/verify").isFailure)
+        assertTrue(LicenseValidationUtils.validateVerificationEndpoint("https://licensing.example.com/api/verify").isSuccess)
+
+        // HMAC-SHA256 signature verification
+        val payload = """{"valid":true,"plan":"ANNUAL"}"""
+        val secretBytes = "test-signing-secret".toByteArray(Charsets.UTF_8)
+        val mac = javax.crypto.Mac.getInstance("HmacSHA256").apply {
+            init(javax.crypto.spec.SecretKeySpec(secretBytes, "HmacSHA256"))
+        }.doFinal(payload.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+        assertTrue(LicenseValidationUtils.verifyHmacSha256Signature(payload, mac, secretBytes))
+        assertFalse(LicenseValidationUtils.verifyHmacSha256Signature(payload, "0000", secretBytes))
+
+        // Honest unconfigured backend behavior (never fakes verification)
+        val verifier = NetworkLicenseVerifier()
+        val unconfigured = verifier.verifyLicenseKey("UNIP-ABCD-1234-WXYZ", "", "admin@acme.com")
+        assertTrue(unconfigured is PaymentVerificationResult.BackendNotConfigured)
+
+        val playStatus = verifier.queryPlayBillingStatus()
+        assertTrue(playStatus is PaymentVerificationResult.BackendNotConfigured)
+        assertEquals(DistributionChannel.GOOGLE_PLAY_BILLING, (playStatus as PaymentVerificationResult.BackendNotConfigured).channel)
+    }
+
+    @Test
+    fun reliabilityHelpersPreventDuplicateEventsDebounceNetworkSwitchesAndHandleOfflineBackoff() {
+        // Duplicate registration / incoming call suppression
+        val dedup = EventDeduplicator(windowMillis = 5_000L)
+        assertTrue(dedup.shouldProcess("call-abc", nowMillis = 1_000L))
+        assertFalse(dedup.shouldProcess("call-abc", nowMillis = 2_500L)) // Retransmission suppressed
+        assertTrue(dedup.shouldProcess("call-abc", nowMillis = 7_000L))  // Window expired
+
+        // Network switch debouncing (Wi-Fi -> 5G rapid flaps)
+        val debouncer = NetworkSwitchDebouncer(debounceWindowMs = 2_500L)
+        assertTrue(debouncer.onNetworkEvent("wifi-1", nowMillis = 10_000L))
+        assertFalse(debouncer.onNetworkEvent("wifi-1", nowMillis = 11_000L)) // Duplicate same-network event suppressed
+        assertTrue(debouncer.onNetworkEvent("cell-2", nowMillis = 11_500L))  // Genuine network change accepted immediately
+        assertFalse(debouncer.onNetworkEvent("cell-2", nowMillis = 12_000L)) // Duplicate cellular event suppressed
+        assertTrue(debouncer.onNetworkEvent("cell-2", nowMillis = 14_500L))  // Accepted after debounce window
+
+        // Offline -> reconnect exponential backoff
+        val backoff0 = SipReconnectPolicy.nextDelayMs(0)
+        val backoff1 = SipReconnectPolicy.nextDelayMs(1)
+        val backoff10 = SipReconnectPolicy.nextDelayMs(10)
+        assertTrue(backoff1 > backoff0)
+        assertEquals(60_000L, backoff10)
+    }
+
+    @Test
+    fun longDurationCallRtpTrackerHandles16BitSequenceWraparoundAccurately() {
+        val tracker = LongCallRtpTracker()
+        // Simulate 3+ hour call wrapping past 65535 -> 0 -> 5 with 2 real lost packets (65534 and 2)
+        val seqs = listOf(65530, 65531, 65532, 65533, /* 65534 lost */ 65535, 0, 1, /* 2 lost */ 3, 4, 5)
+        seqs.forEach { tracker.recordIncomingPacket(it) }
+        assertEquals(10L, tracker.packetsReceived)
+        assertEquals(2L, tracker.packetsLost)
+        val lossPct = tracker.packetLossPercent()
+        assertNotNull(lossPct)
+        assertTrue("Expected ~16.67% loss, got $lossPct", lossPct!! in 16.0..17.5)
     }
 }

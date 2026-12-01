@@ -7,6 +7,7 @@ import com.example.core.data.CallRecordEntity
 import com.example.core.data.SoftphoneRepository
 import com.example.core.model.CallDirection
 import com.example.core.model.RouteType
+import com.example.notifications.CallReminderScheduler
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -35,6 +36,7 @@ data class RecentsUiState(
 
 class RecentsViewModel(
     private val repository: SoftphoneRepository,
+    private val callReminderScheduler: CallReminderScheduler,
 ) : ViewModel() {
 
     private val _filter = MutableStateFlow(CallHistoryFilter.ALL)
@@ -93,15 +95,35 @@ class RecentsViewModel(
         }
     }
 
-    fun saveCallReminder(recordId: Long, reminderAtMillis: Long?, label: String?) {
+    fun saveCallReminder(
+        record: CallRecordEntity,
+        reminderAtMillis: Long?,
+        label: String?,
+    ) {
         viewModelScope.launch {
-            repository.updateCallReminder(recordId, reminderAtMillis, label?.trim())
-            _messages.emit(if (reminderAtMillis != null) "Follow-up reminder saved" else "Reminder cleared")
+            repository.updateCallReminder(record.id, reminderAtMillis, label?.trim())
+            if (reminderAtMillis != null) {
+                val scheduled = callReminderScheduler.scheduleReminder(
+                    reminderId = record.id.toInt(),
+                    triggerAtMillis = reminderAtMillis,
+                    displayName = record.displayName?.ifBlank { record.number } ?: record.number,
+                    number = record.number,
+                    note = label?.trim().orEmpty().ifBlank { record.note },
+                )
+                _messages.emit(
+                    if (scheduled) "Follow-up call reminder scheduled."
+                    else "Reminder saved (alarm scheduler unavailable)."
+                )
+            } else {
+                callReminderScheduler.cancelReminder(record.id.toInt())
+                _messages.emit("Reminder cleared")
+            }
         }
     }
 
     fun deleteRecord(recordId: Long) {
         viewModelScope.launch {
+            callReminderScheduler.cancelReminder(recordId.toInt())
             repository.deleteCallRecord(recordId)
             _messages.emit("Call entry deleted")
         }

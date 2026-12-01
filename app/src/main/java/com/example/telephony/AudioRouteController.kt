@@ -2,10 +2,14 @@ package com.example.telephony
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import com.example.core.model.AudioOutputDeviceInfo
 import com.example.core.model.AudioRoute
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -14,6 +18,12 @@ import kotlinx.coroutines.flow.asStateFlow
 /**
  * Controls Android AudioManager communication mode, AudioFocus, speakerphone, earpiece,
  * wired headset, and Bluetooth audio routing for active VoIP/SIP calls.
+ *
+ * Enhancements:
+ * - Registers an AudioDeviceCallback during active communication sessions to detect live
+ *   Bluetooth / wired headset connect & disconnect events without polling.
+ * - Handles AudioFocus loss callbacks so concurrent cellular calls can hold/pause VoIP cleanly.
+ * - Exposes detailed AudioOutputDeviceInfo entries for the in-call device selector.
  */
 class AudioRouteController(private val context: Context) {
 
@@ -26,15 +36,53 @@ class AudioRouteController(private val context: Context) {
     private val _availableRoutes = MutableStateFlow(listOf(AudioRoute.EARPIECE, AudioRoute.SPEAKER))
     val availableRoutes: StateFlow<List<AudioRoute>> = _availableRoutes.asStateFlow()
 
+    private val _availableDevices = MutableStateFlow<List<AudioOutputDeviceInfo>>(
+        listOf(
+            AudioOutputDeviceInfo(AudioRoute.EARPIECE, "Phone Earpiece", "Built-in receiver"),
+            AudioOutputDeviceInfo(AudioRoute.SPEAKER, "Speakerphone", "Built-in loudspeaker"),
+        )
+    )
+    val availableDevices: StateFlow<List<AudioOutputDeviceInfo>> = _availableDevices.asStateFlow()
+
     private var focusRequest: AudioFocusRequest? = null
     private var previousAudioMode: Int = AudioManager.MODE_NORMAL
     private var inCommunicationSession: Boolean = false
+    private var deviceCallbackRegistered: Boolean = false
+    private var focusLossHandler: (() -> Unit)? = null
+
+    private val audioDeviceCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+            refreshAvailableRoutes()
+        }
+
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+            refreshAvailableRoutes()
+            if (_currentRoute.value !in _availableRoutes.value) {
+                setAudioRoute(AudioRoute.EARPIECE)
+            }
+        }
+    }
+
+    private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        when (focusChange) {
+            AudioManager.AUDIOFOCUS_LOSS,
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                focusLossHandler?.invoke()
+            }
+        }
+    }
+
+    fun setOnAudioFocusLostListener(listener: (() -> Unit)?) {
+        focusLossHandler = listener
+    }
 
     fun refreshAvailableRoutes() {
         val am = audioManager ?: return
-        val routes = mutableListOf<AudioRoute>()
-        routes.add(AudioRoute.EARPIECE)
-        routes.add(AudioRoute.SPEAKER)
+        val routes = mutableListOf(AudioRoute.EARPIECE, AudioRoute.SPEAKER)
+        val deviceInfos = mutableListOf(
+            AudioOutputDeviceInfo(AudioRoute.EARPIECE, "Phone Earpiece", "Built-in receiver"),
+            AudioOutputDeviceInfo(AudioRoute.SPEAKER, "Speakerphone", "Built-in loudspeaker"),
+        )
 
         val devices = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             runCatching { am.availableCommunicationDevices }.getOrDefault(emptyList())
@@ -42,18 +90,39 @@ class AudioRouteController(private val context: Context) {
             runCatching { am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).toList() }.getOrDefault(emptyList())
         }
 
-        val hasBluetooth = devices.any {
+        val btDevice = devices.firstOrNull {
             it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
                 (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && it.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
         }
-        val hasWired = devices.any {
+        val wiredDevice = devices.firstOrNull {
             it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
                 it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
                 it.type == AudioDeviceInfo.TYPE_USB_HEADSET
         }
-        if (hasBluetooth) routes.add(AudioRoute.BLUETOOTH)
-        if (hasWired) routes.add(AudioRoute.WIRED_HEADSET)
+
+        if (btDevice != null) {
+            routes.add(AudioRoute.BLUETOOTH)
+            deviceInfos.add(
+                AudioOutputDeviceInfo(
+                    route = AudioRoute.BLUETOOTH,
+                    displayName = btDevice.productName?.toString().orEmpty().ifBlank { "Bluetooth Headset" },
+                    detail = formatDeviceType(btDevice.type),
+                )
+            )
+        }
+        if (wiredDevice != null) {
+            routes.add(AudioRoute.WIRED_HEADSET)
+            deviceInfos.add(
+                AudioOutputDeviceInfo(
+                    route = AudioRoute.WIRED_HEADSET,
+                    displayName = wiredDevice.productName?.toString().orEmpty().ifBlank { "Wired / USB Headset" },
+                    detail = formatDeviceType(wiredDevice.type),
+                )
+            )
+        }
+
         _availableRoutes.value = routes.distinct()
+        _availableDevices.value = deviceInfos
     }
 
     fun acquireVoiceCallAudioFocus(preferBluetooth: Boolean = true) {
@@ -62,6 +131,7 @@ class AudioRouteController(private val context: Context) {
             previousAudioMode = am.mode
             inCommunicationSession = true
         }
+        registerDeviceCallback(am)
         refreshAvailableRoutes()
 
         runCatching {
@@ -73,14 +143,14 @@ class AudioRouteController(private val context: Context) {
                 val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
                     .setAudioAttributes(attrs)
                     .setAcceptsDelayedFocusGain(false)
-                    .setOnAudioFocusChangeListener { }
+                    .setOnAudioFocusChangeListener(focusChangeListener)
                     .build()
                 focusRequest = req
                 am.requestAudioFocus(req)
             } else {
                 @Suppress("DEPRECATION")
                 am.requestAudioFocus(
-                    null,
+                    focusChangeListener,
                     AudioManager.STREAM_VOICE_CALL,
                     AudioManager.AUDIOFOCUS_GAIN_TRANSIENT
                 )
@@ -151,6 +221,7 @@ class AudioRouteController(private val context: Context) {
 
     fun releaseVoiceCallAudioFocus() {
         val am = audioManager ?: return
+        unregisterDeviceCallback(am)
         runCatching {
             am.isMicrophoneMute = false
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -168,7 +239,7 @@ class AudioRouteController(private val context: Context) {
                 focusRequest = null
             } else {
                 @Suppress("DEPRECATION")
-                am.abandonAudioFocus(null)
+                am.abandonAudioFocus(focusChangeListener)
             }
             am.mode = if (inCommunicationSession) previousAudioMode else AudioManager.MODE_NORMAL
             inCommunicationSession = false
@@ -205,6 +276,22 @@ class AudioRouteController(private val context: Context) {
             }
             preferred?.let { "${it.productName} (${formatDeviceType(it.type)})" } ?: "System Default"
         }.getOrDefault("System Default")
+    }
+
+    private fun registerDeviceCallback(am: AudioManager) {
+        if (deviceCallbackRegistered) return
+        runCatching {
+            am.registerAudioDeviceCallback(audioDeviceCallback, Handler(Looper.getMainLooper()))
+            deviceCallbackRegistered = true
+        }
+    }
+
+    private fun unregisterDeviceCallback(am: AudioManager) {
+        if (!deviceCallbackRegistered) return
+        runCatching {
+            am.unregisterAudioDeviceCallback(audioDeviceCallback)
+        }
+        deviceCallbackRegistered = false
     }
 
     private fun formatDeviceType(type: Int): String = when (type) {

@@ -21,11 +21,15 @@ object ContactPortability {
         val imported = linkedMapOf<String, ContactEntity>()
 
         val projection = arrayOf(
+            ContactsContract.CommonDataKinds.Phone.CONTACT_ID,
             ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
             ContactsContract.CommonDataKinds.Phone.NUMBER,
             ContactsContract.CommonDataKinds.Phone.PHOTO_URI,
             ContactsContract.CommonDataKinds.Phone.STARRED,
         )
+
+        val groupedNumbers = linkedMapOf<String, MutableList<String>>()
+        val groupedMeta = linkedMapOf<String, Triple<String, String?, Boolean>>()
 
         runCatching {
             resolver.query(
@@ -35,31 +39,45 @@ object ContactPortability {
                 null,
                 "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} ASC"
             )?.use { cursor ->
+                val idCol = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.CONTACT_ID)
                 val nameCol = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
                 val numCol = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
                 val photoCol = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.PHOTO_URI)
                 val starCol = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.STARRED)
 
                 while (cursor.moveToNext()) {
+                    val contactId = if (idCol >= 0) cursor.getString(idCol)?.trim().orEmpty() else ""
                     val name = if (nameCol >= 0) cursor.getString(nameCol)?.trim().orEmpty() else ""
                     val num = if (numCol >= 0) cursor.getString(numCol)?.trim().orEmpty() else ""
                     val photo = if (photoCol >= 0) cursor.getString(photoCol) else null
                     val starred = if (starCol >= 0) cursor.getInt(starCol) == 1 else false
 
                     if (name.isNotBlank() && num.isNotBlank()) {
-                        val key = "${name.lowercase()}|${num.filter { it.isDigit() }}"
-                        if (!imported.containsKey(key)) {
-                            imported[key] = ContactEntity(
-                                name = name,
-                                phoneNumber = num,
-                                photoUri = photo,
-                                isFavorite = starred,
-                                groupName = "Imported",
-                            )
+                        val groupKey = if (contactId.isNotBlank()) "id:$contactId" else "name:${name.lowercase()}"
+                        val numbers = groupedNumbers.getOrPut(groupKey) { mutableListOf() }
+                        val numDigits = num.filter(Char::isDigit)
+                        if (numbers.none { it.filter(Char::isDigit) == numDigits && numDigits.isNotEmpty() }) {
+                            numbers.add(num)
+                        }
+                        if (!groupedMeta.containsKey(groupKey)) {
+                            groupedMeta[groupKey] = Triple(name, photo, starred)
                         }
                     }
                 }
             }
+        }
+        groupedNumbers.forEach { (groupKey, numbers) ->
+            val meta = groupedMeta[groupKey] ?: return@forEach
+            val primary = numbers.firstOrNull().orEmpty()
+            val extra = numbers.drop(1).joinToString(", ")
+            imported[groupKey] = ContactEntity(
+                name = meta.first,
+                phoneNumber = primary,
+                additionalPhoneNumbers = extra,
+                photoUri = meta.second,
+                isFavorite = meta.third,
+                groupName = "Imported",
+            )
         }
         imported.values.toList()
     }
@@ -69,8 +87,9 @@ object ContactPortability {
             appendLine("BEGIN:VCARD")
             appendLine("VERSION:3.0")
             appendLine("FN:${escapeVCard(contact.name)}")
-            if (contact.phoneNumber.isNotBlank()) {
-                appendLine("TEL;TYPE=CELL:${contact.phoneNumber}")
+            contact.allPhoneNumbers().forEachIndexed { idx, num ->
+                val type = if (idx == 0) "CELL" else "VOICE"
+                appendLine("TEL;TYPE=$type:$num")
             }
             if (contact.sipUri.isNotBlank()) {
                 appendLine("IMPP;TYPE=SIP:${contact.sipUri}")

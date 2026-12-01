@@ -1,0 +1,13 @@
+{
+  "name": "uniphone-subscription-backend",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test test/backend.test.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

@@ -12,10 +12,22 @@
 #   public *;
 #}
 
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
-#-keepattributes SourceFile,LineNumberTable
+# Preserve stack trace line numbers for sanitized local CrashGuard diagnostics
+-keepattributes SourceFile,LineNumberTable
 
-# If you keep the line number information, uncomment this to
-# hide the original source file name.
-#-renamesourcefileattribute SourceFile
+# Keep BuildConfig identity constants
+-keep class com.example.BuildConfig { *; }
+
+# Keep Room database, entities, and generated implementations
+-keep class * extends androidx.room.RoomDatabase
+-keep @androidx.room.Entity class *
+-keep class com.example.core.data.** { *; }
+
+# Keep Android manifest components & AppWidgetProvider
+-keep public class com.example.widget.SoftphoneQuickWidgetProvider
+-keep public class com.example.notifications.**
+-keep public class com.example.sip.SoftphoneConnectionService
+
+# Keep OkHttp / Kotlin coroutines annotations cleanly
+-dontwarn okhttp3.**
+-dontwarn okio.**

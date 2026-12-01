@@ -11,6 +11,8 @@
     <string name="notification_channel_sip_service_desc">Maintains active SIP registration for incoming VoIP calls</string>
     <string name="notification_channel_incoming_calls">Incoming SIP Calls</string>
     <string name="notification_channel_incoming_calls_desc">High-priority alerts for incoming VoIP calls</string>
+    <string name="notification_channel_call_reminders">Call-Back Reminders</string>
+    <string name="notification_channel_call_reminders_desc">Scheduled follow-up reminders to return calls</string>
     <string name="action_answer">Answer</string>
     <string name="action_decline">Decline</string>
     <string name="action_end_call">End Call</string>
@@ -24,4 +26,5 @@
     <string name="cd_toggle_sip_uri">Toggle SIP URI keyboard</string>
     <string name="cd_contact_avatar">Contact avatar</string>
     <string name="cd_back">Navigate back</string>
+    <string name="widget_description">Quick access to UniPhone Dialer, Recents, Contacts and live SIP/SIM status</string>
 </resources>

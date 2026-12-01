@@ -11,7 +11,9 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.unit.dp
+import com.example.core.model.AccentPalette
 import com.example.core.model.ThemeMode
 
 @Immutable
@@ -47,11 +49,11 @@ val LocalSoftphoneColors = staticCompositionLocalOf {
     )
 }
 
-private val AmoledColorScheme = darkColorScheme(
-    primary = SignalTeal,
-    onPrimary = Color(0xFF00201A),
-    primaryContainer = SignalTealDeep,
-    onPrimaryContainer = Color(0xFF7AF5DB),
+private fun buildAmoledColorScheme(accent: Color) = darkColorScheme(
+    primary = accent,
+    onPrimary = Color(0xFF001A14),
+    primaryContainer = lerp(AmoledSurfaceElevated, accent, 0.25f),
+    onPrimaryContainer = lerp(Color.White, accent, 0.45f),
     secondary = Sim1Sapphire,
     onSecondary = Color.White,
     secondaryContainer = Color(0xFF102446),
@@ -79,11 +81,11 @@ private val AmoledColorScheme = darkColorScheme(
     onErrorContainer = Color(0xFFFECACA),
 )
 
-private val GraphiteDarkColorScheme = darkColorScheme(
-    primary = SignalTeal,
-    onPrimary = Color(0xFF00201A),
-    primaryContainer = SignalTealDeep,
-    onPrimaryContainer = Color(0xFF7AF5DB),
+private fun buildGraphiteDarkColorScheme(accent: Color) = darkColorScheme(
+    primary = accent,
+    onPrimary = Color(0xFF001A14),
+    primaryContainer = lerp(DarkSurfaceElevated, accent, 0.28f),
+    onPrimaryContainer = lerp(Color.White, accent, 0.45f),
     secondary = Sim1Sapphire,
     onSecondary = Color.White,
     secondaryContainer = Color(0xFF172C52),
@@ -111,11 +113,11 @@ private val GraphiteDarkColorScheme = darkColorScheme(
     onErrorContainer = Color(0xFFFECACA),
 )
 
-private val PorcelainLightColorScheme = lightColorScheme(
-    primary = SignalTealLight,
+private fun buildPorcelainLightColorScheme(accent: Color) = lightColorScheme(
+    primary = accent,
     onPrimary = Color.White,
-    primaryContainer = SignalTealContainerLight,
-    onPrimaryContainer = Color(0xFF002D24),
+    primaryContainer = lerp(Color.White, accent, 0.16f),
+    onPrimaryContainer = lerp(Color.Black, accent, 0.55f),
     secondary = Color(0xFF1D4ED8),
     onSecondary = Color.White,
     secondaryContainer = Color(0xFFDBEAFE),
@@ -154,6 +156,7 @@ val SoftphoneShapes = Shapes(
 @Composable
 fun UniversalSoftphoneTheme(
     themeMode: ThemeMode = ThemeMode.AMOLED,
+    accentPalette: AccentPalette = AccentPalette.SIGNAL_TEAL,
     content: @Composable () -> Unit,
 ) {
     val systemDark = isSystemInDarkTheme()
@@ -162,11 +165,14 @@ fun UniversalSoftphoneTheme(
         else -> themeMode
     }
 
+    val darkAccent = Color(accentPalette.darkPrimaryHex)
+    val lightAccent = Color(accentPalette.lightPrimaryHex)
+
     val colorScheme = when (resolvedMode) {
-        ThemeMode.AMOLED -> AmoledColorScheme
-        ThemeMode.DARK -> GraphiteDarkColorScheme
-        ThemeMode.LIGHT -> PorcelainLightColorScheme
-        ThemeMode.SYSTEM -> GraphiteDarkColorScheme
+        ThemeMode.AMOLED -> buildAmoledColorScheme(darkAccent)
+        ThemeMode.DARK -> buildGraphiteDarkColorScheme(darkAccent)
+        ThemeMode.LIGHT -> buildPorcelainLightColorScheme(lightAccent)
+        ThemeMode.SYSTEM -> buildGraphiteDarkColorScheme(darkAccent)
     }
 
     val extended = when (resolvedMode) {
@@ -174,7 +180,7 @@ fun UniversalSoftphoneTheme(
             sim1Accent = Sim1Sapphire,
             sim2Accent = Sim2Amber,
             esimAccent = EsimViolet,
-            sipAccent = SignalTeal,
+            sipAccent = darkAccent,
             callActive = CallActiveGreen,
             callEnd = CallEndCrimson,
             callHold = CallHoldAmber,
@@ -188,7 +194,7 @@ fun UniversalSoftphoneTheme(
             sim1Accent = Sim1Sapphire,
             sim2Accent = Sim2Amber,
             esimAccent = EsimViolet,
-            sipAccent = SignalTeal,
+            sipAccent = darkAccent,
             callActive = CallActiveGreen,
             callEnd = CallEndCrimson,
             callHold = CallHoldAmber,
@@ -202,7 +208,7 @@ fun UniversalSoftphoneTheme(
             sim1Accent = Color(0xFF2563EB),
             sim2Accent = Color(0xFFD97706),
             esimAccent = Color(0xFF7C3AED),
-            sipAccent = SignalTealLight,
+            sipAccent = lightAccent,
             callActive = Color(0xFF059669),
             callEnd = Color(0xFFDC2626),
             callHold = Color(0xFFD97706),

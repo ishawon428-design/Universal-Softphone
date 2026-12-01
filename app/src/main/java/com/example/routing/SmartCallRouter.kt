@@ -74,6 +74,7 @@ sealed interface RouteDecision {
         val destination: String,
         val sipErrorReason: String,
         val availableSimRoutes: List<CallRoute.SimRoute>,
+        val requiredSipAccountId: Int? = null,
     ) : RouteDecision
 
     data class NoRouteAvailable(
@@ -93,6 +94,7 @@ class SmartCallRouter {
         sipRegState: SipRegistrationState,
         contact: ContactEntity? = null,
         explicitOverrideRoute: CallRoute? = null,
+        savedSipAccounts: List<SipAccountConfig> = emptyList(),
     ): RouteDecision {
         val trimmed = rawDestination.trim()
         if (trimmed.isEmpty()) {
@@ -108,6 +110,8 @@ class SmartCallRouter {
                 domain = sipConfig.domain,
                 transport = sipConfig.transport,
                 isRegistered = isSipRegistered,
+                accountId = sipConfig.id,
+                profileName = sipConfig.effectiveProfileName,
             )
         } else {
             null
@@ -166,25 +170,37 @@ class SmartCallRouter {
 
         val normalizedPhone = PhoneNumberFormatter.stripToDialablePhone(trimmed)
 
-        // 3. Contact-specific route preference
+        // 3. Contact-specific route preference (supports preferred SIM and preferred SIP profile)
         if (contact?.preferredRouteType != null) {
             when (contact.preferredRouteType) {
                 RouteType.SIP.name -> {
-                    return if (sipRoute != null && isSipRegistered) {
-                        RouteDecision.DirectRoute(
+                    val preferredSipId = contact.preferredSipAccountId
+                    val preferredProfile = preferredSipId?.let { id ->
+                        savedSipAccounts.firstOrNull { it.id == id }
+                    }
+                    val activeMatchesPreferred = preferredSipId == null || sipConfig.id == preferredSipId
+
+                    if (sipRoute != null && isSipRegistered && activeMatchesPreferred) {
+                        return RouteDecision.DirectRoute(
                             route = sipRoute,
                             destination = PhoneNumberFormatter.normalizeSipUri(
                                 contact.sipUri.ifBlank { normalizedPhone },
                                 sipConfig.domain
                             ),
                         )
-                    } else {
-                        RouteDecision.ConfirmSipFallback(
-                            destination = normalizedPhone,
-                            sipErrorReason = "Contact prefers SIP, but ${describeSipFailure(sipRegState)}.",
-                            availableSimRoutes = simRoutes,
-                        )
                     }
+
+                    val reason = if (!activeMatchesPreferred && preferredProfile != null) {
+                        "Contact prefers SIP profile '${preferredProfile.effectiveProfileName}', which is not currently active."
+                    } else {
+                        "Contact prefers SIP, but ${describeSipFailure(sipRegState)}."
+                    }
+                    return RouteDecision.ConfirmSipFallback(
+                        destination = contact.sipUri.ifBlank { normalizedPhone },
+                        sipErrorReason = reason,
+                        availableSimRoutes = if (contact.phoneNumber.isNotBlank() || !isSipDestination) simRoutes else emptyList(),
+                        requiredSipAccountId = if (!activeMatchesPreferred) preferredSipId else null,
+                    )
                 }
                 RouteType.SIM.name -> {
                     val preferredSim = simRoutes.firstOrNull {

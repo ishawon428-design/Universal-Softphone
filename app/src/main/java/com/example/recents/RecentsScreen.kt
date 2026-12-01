@@ -79,7 +79,7 @@ import java.util.Locale
 @Composable
 fun RecentsScreen(
     viewModel: RecentsViewModel,
-    onRedial: (String) -> Unit,
+    onRedialRecord: (CallRecordEntity) -> Unit,
     onShowSnackbar: (String) -> Unit,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -266,12 +266,12 @@ fun RecentsScreen(
                                     }
                                 }
                                 IconButton(
-                                    onClick = { onRedial(record.number) },
+                                    onClick = { onRedialRecord(record) },
                                     modifier = Modifier.testTag("redial_${record.id}"),
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.Call,
-                                        contentDescription = "Redial ${record.number}",
+                                        contentDescription = "Call back ${record.number}",
                                         tint = ext.callActive,
                                     )
                                 }
@@ -302,8 +302,13 @@ fun RecentsScreen(
                     style = MaterialTheme.typography.titleLarge,
                 )
                 Text(
-                    text = "${record.number} • ${record.routeLabel} • ${record.status}",
+                    text = "${record.number} • ${record.direction} • ${record.routeLabel.ifBlank { record.routeType }}",
                     style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    text = "${formatTimestamp(record.timestampMillis)} • Duration: ${formatDuration(record.durationSeconds)} • Status: ${record.status}",
+                    style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 if (record.sipResponseCode != null) {
@@ -328,15 +333,27 @@ fun RecentsScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
                         onClick = {
-                            val inOneHour = System.currentTimeMillis() + 3_600_000L
-                            viewModel.saveCallReminder(record.id, inOneHour, "Call back in 1 hour")
+                            val inFifteen = System.currentTimeMillis() + 15 * 60_000L
+                            viewModel.saveCallReminder(record, inFifteen, "Call back in 15 min")
                             selectedRecord = null
                         },
                         modifier = Modifier.weight(1f),
                     ) {
                         Icon(Icons.Default.Alarm, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Remind +1h")
+                        Spacer(Modifier.width(4.dp))
+                        Text("+15m")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            val inOneHour = System.currentTimeMillis() + 3_600_000L
+                            viewModel.saveCallReminder(record, inOneHour, "Call back in 1 hour")
+                            selectedRecord = null
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(Icons.Default.Alarm, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("+1h")
                     }
                     Button(
                         onClick = {
@@ -346,6 +363,16 @@ fun RecentsScreen(
                         modifier = Modifier.weight(1f),
                     ) {
                         Text("Save Note")
+                    }
+                }
+                if (record.reminderAtMillis != null) {
+                    TextButton(
+                        onClick = {
+                            viewModel.saveCallReminder(record, null, null)
+                            selectedRecord = null
+                        },
+                    ) {
+                        Text("Cancel Active Reminder")
                     }
                 }
 
@@ -366,12 +393,13 @@ fun RecentsScreen(
                     Button(
                         onClick = {
                             selectedRecord = null
-                            onRedial(record.number)
+                            onRedialRecord(record)
                         },
+                        modifier = Modifier.testTag("recents_detail_redial_button"),
                     ) {
                         Icon(Icons.Default.Call, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("Redial")
+                        Text("Call Back")
                     }
                 }
                 Spacer(Modifier.height(16.dp))

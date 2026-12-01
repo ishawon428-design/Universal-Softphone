@@ -93,55 +93,10 @@ fun DialerScreen(
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val ext = LocalSoftphoneColors.current
 
-    var pendingCallPerm by remember { mutableStateOf<PendingDialRequest?>(null) }
-    var pendingSipMic by remember { mutableStateOf<Pair<String, String?>?>(null) }
-
     val phoneStatePermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
         viewModel.refreshSims()
-    }
-
-    val callPhonePermLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        val req = pendingCallPerm
-        pendingCallPerm = null
-        if (granted && req != null) {
-            viewModel.onCallPhonePermissionGranted(req)
-        } else if (req != null) {
-            onShowSnackbar("CALL_PHONE permission denied. Unable to place direct SIM call.")
-        }
-    }
-
-    val micPermLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        val req = pendingSipMic
-        pendingSipMic = null
-        if (req != null) {
-            if (!granted) {
-                onShowSnackbar("Microphone permission denied — remote party will not hear you.")
-            }
-            viewModel.onMicPermissionResultForSip(req.first, req.second)
-        }
-    }
-
-    LaunchedEffect(Unit) {
-        viewModel.events.collect { event ->
-            when (event) {
-                is DialerEvent.ShowMessage -> onShowSnackbar(event.message)
-                is DialerEvent.RequestCallPhonePermission -> {
-                    pendingCallPerm = event.pending
-                    callPhonePermLauncher.launch(Manifest.permission.CALL_PHONE)
-                }
-                is DialerEvent.RequestMicPermissionForSip -> {
-                    pendingSipMic = event.destinationSipUri to event.displayName
-                    micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                }
-                is DialerEvent.OpenInCallScreen -> onOpenInCallScreen()
-            }
-        }
     }
 
     Box(
@@ -290,10 +245,7 @@ fun DialerScreen(
                                             )
                                         }
                                         IconButton(
-                                            onClick = {
-                                                val dest = contact.phoneNumber.ifBlank { contact.sipUri }
-                                                viewModel.initiateCall(dest, contact)
-                                            },
+                                            onClick = { viewModel.initiateCallForContact(contact) },
                                             modifier = Modifier.testTag("t9_call_${contact.id}"),
                                         ) {
                                             Icon(
@@ -303,6 +255,40 @@ fun DialerScreen(
                                             )
                                         }
                                     }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (state.input.isEmpty() && state.recentContacts.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        state.recentContacts.take(5).forEach { recent ->
+                            Surface(
+                                onClick = { viewModel.initiateCallForContact(recent) },
+                                shape = RoundedCornerShape(999.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                border = BorderStroke(1.dp, ext.cardBorder),
+                                modifier = Modifier.testTag("dialer_recent_contact_${recent.id}"),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    ContactAvatar(name = recent.name, photoUri = recent.photoUri, size = 22.dp)
+                                    Text(
+                                        text = recent.name,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
                                 }
                             }
                         }
@@ -525,142 +511,5 @@ fun DialerScreen(
                 }
             }
         }
-    }
-
-    // Smart Route Selection Bottom Sheet ("Ask Every Time")
-    state.routePrompt?.let { prompt ->
-        ModalBottomSheet(
-            onDismissRequest = viewModel::dismissPrompts,
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            containerColor = MaterialTheme.colorScheme.surface,
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Text(
-                    text = "Choose Call Route",
-                    style = MaterialTheme.typography.titleLarge,
-                )
-                Text(
-                    text = "Dialing ${prompt.destination}",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-                prompt.availableRoutes.forEach { route ->
-                    val accent = when (route) {
-                        is CallRoute.SipRoute -> ext.sipAccent
-                        is CallRoute.SimRoute -> when {
-                            route.sim.isEmbedded -> ext.esimAccent
-                            route.sim.slotIndex == 0 -> ext.sim1Accent
-                            else -> ext.sim2Accent
-                        }
-                    }
-                    val subtitle = when (route) {
-                        is CallRoute.SipRoute -> if (route.isRegistered) {
-                            "Registered • ${route.transport.label}"
-                        } else {
-                            "Not Registered • Requires active SIP connection"
-                        }
-                        is CallRoute.SimRoute -> buildString {
-                            append(route.sim.networkTypeLabel)
-                            route.sim.phoneNumber?.let { append(" • $it") }
-                        }
-                    }
-
-                    SoftphoneSurfaceCard(
-                        onClick = { viewModel.confirmPromptRoute(route) },
-                        borderColor = accent.copy(alpha = 0.45f),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("route_choice_${route.shortLabel}"),
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(40.dp)
-                                    .clip(CircleShape)
-                                    .background(accent.copy(alpha = 0.16f)),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    imageVector = if (route is CallRoute.SipRoute) Icons.Default.WifiCalling3 else Icons.Default.SimCard,
-                                    contentDescription = null,
-                                    tint = accent,
-                                )
-                            }
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(route.label, style = MaterialTheme.typography.titleMedium)
-                                Text(
-                                    subtitle,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        }
-                    }
-                }
-                Spacer(Modifier.height(16.dp))
-            }
-        }
-    }
-
-    // Strict User-Confirmed SIP Fallback Dialog (Never silently switch to paid cellular SIM)
-    state.sipFallbackPrompt?.let { fallback ->
-        AlertDialog(
-            onDismissRequest = viewModel::dismissPrompts,
-            icon = {
-                Icon(
-                    imageVector = Icons.Default.Warning,
-                    contentDescription = null,
-                    tint = ext.callHold,
-                )
-            },
-            title = { Text("SIP Route Unavailable") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        text = "${fallback.sipErrorReason}. Universal Softphone will never silently switch to a paid cellular call.",
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                    if (fallback.availableSimRoutes.isNotEmpty()) {
-                        Text(
-                            text = "Switch to a cellular SIM instead?",
-                            style = MaterialTheme.typography.titleSmall,
-                        )
-                        fallback.availableSimRoutes.forEach { simRoute ->
-                            FilledTonalButton(
-                                onClick = { viewModel.confirmFallbackToSim(simRoute) },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("fallback_sim_${simRoute.sim.subscriptionId}"),
-                            ) {
-                                Icon(Icons.Default.SimCard, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(8.dp))
-                                Text("Call via ${simRoute.label}")
-                            }
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = viewModel::retrySipRegistrationFromFallback,
-                    modifier = Modifier.testTag("retry_sip_button"),
-                ) {
-                    Text("Retry SIP")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = viewModel::dismissPrompts) {
-                    Text("Cancel")
-                }
-            },
-        )
     }
 }

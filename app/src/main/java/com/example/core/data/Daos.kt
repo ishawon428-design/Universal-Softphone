@@ -4,6 +4,7 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Transaction
 import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
 
@@ -14,6 +15,9 @@ interface ContactDao {
 
     @Query("SELECT * FROM contacts WHERE isFavorite = 1 ORDER BY name COLLATE NOCASE ASC")
     fun observeFavorites(): Flow<List<ContactEntity>>
+
+    @Query("SELECT * FROM contacts WHERE id = :id LIMIT 1")
+    fun observeById(id: Long): Flow<ContactEntity?>
 
     @Query("SELECT * FROM contacts WHERE speedDialSlot = :slot LIMIT 1")
     suspend fun getBySpeedDialSlot(slot: Int): ContactEntity?
@@ -72,15 +76,86 @@ interface CallRecordDao {
 
 @Dao
 interface SipAccountDao {
-    @Query("SELECT * FROM sip_accounts WHERE id = 1 LIMIT 1")
+    @Query("SELECT * FROM sip_accounts ORDER BY isActive DESC, id ASC")
+    fun observeAllAccounts(): Flow<List<SipAccountEntity>>
+
+    @Query("SELECT * FROM sip_accounts WHERE isActive = 1 LIMIT 1")
+    fun observeActiveAccount(): Flow<SipAccountEntity?>
+
+    @Query("SELECT * FROM sip_accounts ORDER BY isActive DESC, id ASC LIMIT 1")
     fun observePrimaryAccount(): Flow<SipAccountEntity?>
 
-    @Query("SELECT * FROM sip_accounts WHERE id = 1 LIMIT 1")
+    @Query("SELECT * FROM sip_accounts ORDER BY isActive DESC, id ASC")
+    suspend fun getAllAccounts(): List<SipAccountEntity>
+
+    @Query("SELECT * FROM sip_accounts WHERE isActive = 1 LIMIT 1")
+    suspend fun getActiveAccount(): SipAccountEntity?
+
+    @Query("SELECT * FROM sip_accounts ORDER BY isActive DESC, id ASC LIMIT 1")
     suspend fun getPrimaryAccount(): SipAccountEntity?
 
+    @Query("SELECT * FROM sip_accounts WHERE id = :id LIMIT 1")
+    suspend fun getById(id: Int): SipAccountEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsert(account: SipAccountEntity)
+    suspend fun upsert(account: SipAccountEntity): Long
+
+    @Query("UPDATE sip_accounts SET isActive = CASE WHEN id = :activeId THEN 1 ELSE 0 END")
+    suspend fun markOnlyActive(activeId: Int)
+
+    @Transaction
+    suspend fun upsertAndOptionallyActivate(account: SipAccountEntity, makeActive: Boolean): Int {
+        val insertedId = upsert(account).toInt()
+        val effectiveId = if (account.id > 0) account.id else insertedId
+        if (makeActive) {
+            markOnlyActive(effectiveId)
+        }
+        return effectiveId
+    }
+
+    @Query("DELETE FROM sip_accounts WHERE id = :id")
+    suspend fun deleteById(id: Int)
 
     @Query("DELETE FROM sip_accounts")
     suspend fun deleteAll()
 }
+
+@Dao
+interface CallQualityDao {
+    @Query("SELECT * FROM call_quality_history ORDER BY timestampMillis DESC LIMIT 50")
+    fun observeRecentQualityRecords(): Flow<List<CallQualityRecordEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insert(record: CallQualityRecordEntity): Long
+
+    @Query("DELETE FROM call_quality_history")
+    suspend fun deleteAll()
+}
+
+@Dao
+interface CommercialAccountDao {
+    @Query("SELECT * FROM commercial_account WHERE id = 1 LIMIT 1")
+    fun observeAccount(): Flow<CommercialAccountEntity?>
+
+    @Query("SELECT * FROM commercial_account WHERE id = 1 LIMIT 1")
+    suspend fun getAccount(): CommercialAccountEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(account: CommercialAccountEntity)
+
+    @Query("DELETE FROM commercial_account")
+    suspend fun deleteAll()
+}
+
+@Dao
+interface PurchaseHistoryDao {
+    @Query("SELECT * FROM purchase_history ORDER BY timestampMillis DESC LIMIT 50")
+    fun observeAllPurchases(): Flow<List<PurchaseHistoryEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insert(record: PurchaseHistoryEntity): Long
+
+    @Query("DELETE FROM purchase_history")
+    suspend fun deleteAll()
+}
+

@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
+import android.telephony.TelephonyManager
 import androidx.core.content.ContextCompat
 import com.example.core.model.NetworkDiagnosticsSnapshot
 import com.example.telephony.AudioRouteController
@@ -13,8 +14,8 @@ import java.net.Inet4Address
 import java.net.NetworkInterface
 
 /**
- * Collects real, verifiable Android network, interface, audio device, and permission diagnostics.
- * Never fabricates telemetry values.
+ * Collects real, verifiable Android network, signal strength, audio device, and permission diagnostics.
+ * Never fabricates telemetry values — unavailable hardware/OS signals report "Unavailable".
  */
 class NetworkDiagnosticsCollector(
     private val context: Context,
@@ -37,6 +38,8 @@ class NetworkDiagnosticsCollector(
         val isMetered = cm?.isActiveNetworkMetered ?: false
         val isVpn = caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
 
+        val (signalDbm, signalBars, signalSummary) = readRealSignalStrength(caps, networkType)
+
         val localIp = runCatching {
             NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
                 .filter { it.isUp && !it.isLoopback }
@@ -53,6 +56,13 @@ class NetworkDiagnosticsCollector(
             true
         }
 
+        val hasBtPerm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) ==
+                PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+
         return NetworkDiagnosticsSnapshot(
             isConnected = isConnected,
             networkType = networkType,
@@ -60,6 +70,9 @@ class NetworkDiagnosticsCollector(
             isVpnActive = isVpn,
             localIpAddress = localIp,
             stunMappedAddress = stunMappedAddress,
+            signalStrengthDbm = signalDbm,
+            signalLevelBars = signalBars,
+            signalSummary = signalSummary,
             audioModeLabel = audioRouteController.getCurrentAudioModeLabel(),
             activeAudioDevice = audioRouteController.getActiveOutputDeviceLabel(),
             microphonePermissionGranted = ContextCompat.checkSelfPermission(
@@ -72,6 +85,46 @@ class NetworkDiagnosticsCollector(
                 context, Manifest.permission.CALL_PHONE
             ) == PackageManager.PERMISSION_GRANTED,
             notificationsPermissionGranted = hasNotifPerm,
+            bluetoothPermissionGranted = hasBtPerm,
+            contactsPermissionGranted = ContextCompat.checkSelfPermission(
+                context, Manifest.permission.READ_CONTACTS
+            ) == PackageManager.PERMISSION_GRANTED,
         )
+    }
+
+    private fun readRealSignalStrength(
+        caps: NetworkCapabilities?,
+        networkType: String,
+    ): Triple<Int?, Int?, String> {
+        if (caps == null) return Triple(null, null, "Unavailable (Offline)")
+
+        // 1. Android 10+ NetworkCapabilities.signalStrength (real dBm for Wi-Fi / transport when reported by OS)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val dbm = runCatching { caps.signalStrength }.getOrDefault(NetworkCapabilities.SIGNAL_STRENGTH_UNSPECIFIED)
+            if (dbm != NetworkCapabilities.SIGNAL_STRENGTH_UNSPECIFIED && dbm in -140..-1) {
+                val bars = when {
+                    dbm >= -55 -> 4
+                    dbm >= -67 -> 3
+                    dbm >= -78 -> 2
+                    dbm >= -88 -> 1
+                    else -> 0
+                }
+                return Triple(dbm, bars, "$dbm dBm ($bars/4 • $networkType)")
+            }
+        }
+
+        // 2. Android 9+ TelephonyManager.signalStrength (real cellular level 0..4 when available)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+            networkType == "Cellular Data" &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED
+        ) {
+            val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+            val level = runCatching { tm?.signalStrength?.level }.getOrNull()
+            if (level != null && level in 0..4) {
+                return Triple(null, level, "Cellular $level/4 bars")
+            }
+        }
+
+        return Triple(null, null, "Unavailable")
     }
 }

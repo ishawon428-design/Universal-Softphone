@@ -49,7 +49,11 @@ import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
+import com.example.core.model.AudioOutputDeviceInfo
+import com.example.core.model.TransferState
+
 data class CompletedSipCallEvent(
+    val callId: String = "",
     val remoteNumber: String,
     val remoteName: String?,
     val direction: CallDirection,
@@ -58,6 +62,11 @@ data class CompletedSipCallEvent(
     val wasDeclined: Boolean,
     val sipResponseCode: Int?,
     val routeLabel: String,
+    val codec: String? = null,
+    val rttMs: Long? = null,
+    val jitterMs: Double? = null,
+    val packetLossPercent: Double? = null,
+    val hadNetworkChangeWarning: Boolean = false,
 )
 
 /**
@@ -71,6 +80,7 @@ interface SipEngine {
     val rtpStats: StateFlow<RtpStatsSnapshot>
     val sipLogs: StateFlow<List<SipLogEntry>>
     val stunMappedAddress: StateFlow<String?>
+    val networkChangeWarning: StateFlow<String?>
     val completedCalls: SharedFlow<CompletedSipCallEvent>
 
     fun register(config: SipAccountConfig, password: String)
@@ -83,6 +93,8 @@ interface SipEngine {
     fun toggleHold()
     fun setAudioRoute(route: AudioRoute)
     fun sendDtmf(digit: Char)
+    fun transferCall(targetNumberOrUri: String)
+    fun clearNetworkChangeWarning()
     fun release()
 }
 
@@ -101,6 +113,9 @@ private data class SipCallSession(
     var incomingInviteMessage: SipMessage? = null,
     var connectedAtMillis: Long? = null,
     var authRetried: Boolean = false,
+    var inviteSentNs: Long? = null,
+    var measuredRttMs: Long? = null,
+    var hadNetworkWarning: Boolean = false,
 )
 
 /**
@@ -134,6 +149,9 @@ class NativeSipEngine(
     private val _stunMappedAddress = MutableStateFlow<String?>(null)
     override val stunMappedAddress: StateFlow<String?> = _stunMappedAddress.asStateFlow()
 
+    private val _networkChangeWarning = MutableStateFlow<String?>(null)
+    override val networkChangeWarning: StateFlow<String?> = _networkChangeWarning.asStateFlow()
+
     private val _completedCalls = MutableSharedFlow<CompletedSipCallEvent>(extraBufferCapacity = 8)
     override val completedCalls: SharedFlow<CompletedSipCallEvent> = _completedCalls.asSharedFlow()
 
@@ -152,12 +170,19 @@ class NativeSipEngine(
 
     private var readerJob: Job? = null
     private var refreshJob: Job? = null
+    private var retryJob: Job? = null
+    private var registrationJob: Job? = null
+    private var retryAttemptCount: Int = 0
     private var networkCallbackRegistered = false
+    private var lastObservedNetworkKind: String? = null
+    private val registrationDeduplicator = EventDeduplicator(windowMillis = 2_500L)
+    private val networkSwitchDebouncer = NetworkSwitchDebouncer(debounceWindowMs = 1_500L)
 
     private var regCallId: String = ""
     private var regFromTag: String = ""
     private var regCseq: Int = 1
     private var regAuthRetried: Boolean = false
+    private var lastRegisterSentNs: Long? = null
     private var localSignalingIp: String = "127.0.0.1"
     private var localSignalingPort: Int = 5060
 
@@ -168,25 +193,61 @@ class NativeSipEngine(
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
+            val caps = connectivityManager?.getNetworkCapabilities(network)
+            val newKind = when {
+                caps == null -> "Network"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "Cellular Data"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "Ethernet"
+                else -> "Network"
+            }
+            val signature = "$newKind:${network.networkHandle}"
+            if (!networkSwitchDebouncer.onNetworkEvent(signature)) {
+                return
+            }
+
+            val prevKind = lastObservedNetworkKind
+            lastObservedNetworkKind = newKind
+            if (prevKind != null && prevKind != newKind) {
+                val warn = "Network switched ($prevKind → $newKind). Re-registering SIP automatically."
+                _networkChangeWarning.value = warn
+                callSession?.hadNetworkWarning = true
+                appendLog("NET", warn)
+            }
+
             val cfg = currentConfig ?: return
-            if (cfg.enabled && cfg.isConfigured && currentPassword.isNotEmpty()) {
-                appendLog("NET", "Network available — recovering SIP registration")
+            if (cfg.enabled && cfg.autoRegister && cfg.isConfigured && currentPassword.isNotEmpty()) {
+                appendLog("NET", "Network available ($newKind) — recovering SIP registration")
+                registrationDeduplicator.clear()
                 register(cfg, currentPassword)
             }
         }
 
         override fun onLost(network: Network) {
+            val warn = "Network connection lost — waiting to recover SIP session."
+            _networkChangeWarning.value = warn
+            callSession?.hadNetworkWarning = true
             if (_registrationState.value is SipRegistrationState.Registered) {
-                appendLog("NET", "Network lost — awaiting reconnect")
+                appendLog("NET", warn)
+                val info = SipErrorExplainer.explain(null, "Network connection lost")
                 _registrationState.value = SipRegistrationState.Failed(
                     responseCode = null,
                     reason = "Network connection lost",
+                    explanation = info.explanation,
+                    recoveryHint = info.recoveryHint,
                 )
             }
         }
     }
 
     init {
+        audioRouteController.setOnAudioFocusLostListener {
+            val current = _activeCall.value
+            if (current.phase == ActiveCallPhase.CONNECTED && !current.isOnHold) {
+                appendLog("AUDIO", "Audio focus lost (e.g. cellular call) — placing SIP call on hold")
+                toggleHold()
+            }
+        }
         scope.launch {
             audioRouteController.currentRoute.collect { route ->
                 if (_activeCall.value.isActive) {
@@ -201,6 +262,13 @@ class NativeSipEngine(
                 }
             }
         }
+        scope.launch {
+            audioRouteController.availableDevices.collect { devices ->
+                if (_activeCall.value.isActive) {
+                    _activeCall.value = _activeCall.value.copy(availableAudioDevices = devices)
+                }
+            }
+        }
     }
 
     override fun register(config: SipAccountConfig, password: String) {
@@ -208,11 +276,24 @@ class NativeSipEngine(
             _registrationState.value = SipRegistrationState.Unconfigured
             return
         }
+        // Prevent duplicate concurrent SIP registrations for the exact same profile & transport
+        val regSignature = "${config.id}|${config.sipUri}|${config.domain}:${config.port}|${config.transport.name}"
+        val currentState = _registrationState.value
+        val alreadyActiveSameProfile = currentState is SipRegistrationState.Registering ||
+            (currentState is SipRegistrationState.Registered && currentState.accountId == config.id)
+        if (alreadyActiveSameProfile && !registrationDeduplicator.shouldProcess(regSignature)) {
+            appendLog("SIP", "Skipped duplicate REGISTER request for ${config.sipUri}")
+            return
+        }
+
         currentConfig = config
         currentPassword = password
+        retryJob?.cancel()
+        retryJob = null
+        registrationJob?.cancel()
         registerNetworkObserver()
 
-        scope.launch {
+        registrationJob = scope.launch {
             closeTransport()
             _registrationState.value = SipRegistrationState.Registering(
                 server = "${config.domain}:${config.port}",
@@ -226,7 +307,10 @@ class NativeSipEngine(
             regAuthRetried = false
 
             val transportReady = openTransport(config)
-            if (!transportReady) return@launch
+            if (!transportReady) {
+                scheduleAutoRecovery(config)
+                return@launch
+            }
 
             if (config.stunServer.isNotBlank() && config.transport == SipTransport.UDP) {
                 val mapped = StunClient.discoverMappedAddress(config.stunServer, socket = null)
@@ -236,12 +320,16 @@ class NativeSipEngine(
                 }
             }
 
+            lastRegisterSentNs = System.nanoTime()
             sendRegisterRequest(config, authHeader = null, expires = config.expiresSeconds)
         }
     }
 
     override fun unregister() {
         val cfg = currentConfig
+        retryJob?.cancel()
+        retryJob = null
+        retryAttemptCount = 0
         scope.launch {
             refreshJob?.cancel()
             refreshJob = null
@@ -293,6 +381,7 @@ class NativeSipEngine(
                 direction = CallDirection.OUTGOING,
                 cseq = 1,
                 localRtpPort = localRtpPort,
+                inviteSentNs = System.nanoTime(),
             )
             callSession = session
 
@@ -301,7 +390,7 @@ class NativeSipEngine(
             _activeCall.value = ActiveCallState(
                 callId = callId,
                 routeType = RouteType.SIP,
-                routeLabel = "SIP ${cfg.transport.protocolToken} • ${cfg.domain}",
+                routeLabel = "SIP ${cfg.transport.protocolToken} • ${cfg.effectiveProfileName}",
                 remoteNumber = normalizedTarget,
                 remoteName = displayName,
                 direction = CallDirection.OUTGOING,
@@ -309,6 +398,7 @@ class NativeSipEngine(
                 startedAtMillis = System.currentTimeMillis(),
                 audioRoute = audioRouteController.currentRoute.value,
                 availableAudioRoutes = audioRouteController.availableRoutes.value,
+                availableAudioDevices = audioRouteController.availableDevices.value,
                 statusDetail = "Sending SIP INVITE...",
             )
 
@@ -475,11 +565,64 @@ class NativeSipEngine(
         }
     }
 
+    override fun transferCall(targetNumberOrUri: String) {
+        val cfg = currentConfig ?: return
+        val session = callSession ?: return
+        val trimmed = targetNumberOrUri.trim()
+        if (trimmed.isEmpty()) return
+        val current = _activeCall.value
+        if (current.phase != ActiveCallPhase.CONNECTED && current.phase != ActiveCallPhase.HOLD) {
+            _activeCall.value = current.copy(
+                transferState = TransferState.FAILED,
+                transferStatusDetail = "Blind transfer requires an active connected SIP call.",
+            )
+            return
+        }
+
+        val referToUri = if (trimmed.startsWith("sip:", true) || trimmed.startsWith("sips:", true)) {
+            trimmed
+        } else if (trimmed.contains("@")) {
+            "sip:$trimmed"
+        } else {
+            "sip:$trimmed@${cfg.domain}"
+        }
+
+        _activeCall.value = current.copy(
+            transferState = TransferState.IN_PROGRESS,
+            transferStatusDetail = "Sending SIP REFER to $referToUri...",
+        )
+
+        scope.launch {
+            session.cseq++
+            val contactHost = _stunMappedAddress.value?.substringBefore(":") ?: localSignalingIp
+            val referReq = SipProtocol.buildReferRequest(
+                requestUri = session.remoteContactUri ?: session.remoteUri,
+                transportToken = cfg.transport.protocolToken,
+                contactHost = contactHost,
+                contactPort = localSignalingPort,
+                localAor = "sip:${cfg.username}@${cfg.domain}",
+                localTag = session.localTag,
+                remoteUri = session.remoteUri,
+                remoteTag = session.remoteTag,
+                callId = session.callId,
+                cseq = session.cseq,
+                referToUri = referToUri,
+            )
+            sendRawMessage(referReq, "REFER $referToUri")
+        }
+    }
+
+    override fun clearNetworkChangeWarning() {
+        _networkChangeWarning.value = null
+    }
+
     override fun release() {
         unregisterNetworkObserver()
+        audioRouteController.setOnAudioFocusLostListener(null)
         rtpAudioEngine.stopSession()
         audioRouteController.releaseVoiceCallAudioFocus()
         refreshJob?.cancel()
+        retryJob?.cancel()
         closeTransport()
     }
 
@@ -564,10 +707,13 @@ class NativeSipEngine(
             }
         } catch (e: Exception) {
             val reason = e.localizedMessage ?: e.javaClass.simpleName
+            val info = SipErrorExplainer.explain(null, reason)
             appendLog("ERR", "Transport failure (${config.transport.protocolToken}): $reason")
             _registrationState.value = SipRegistrationState.Failed(
                 responseCode = null,
                 reason = reason,
+                explanation = info.explanation,
+                recoveryHint = info.recoveryHint,
             )
             false
         }
@@ -601,10 +747,15 @@ class NativeSipEngine(
                 }
                 if (read <= 0) {
                     if (_registrationState.value is SipRegistrationState.Registered) {
+                        val reason = "SIP transport closed by remote server"
+                        val info = SipErrorExplainer.explain(null, reason)
                         _registrationState.value = SipRegistrationState.Failed(
                             responseCode = null,
-                            reason = "SIP transport closed by remote server",
+                            reason = reason,
+                            explanation = info.explanation,
+                            recoveryHint = info.recoveryHint,
                         )
+                        currentConfig?.let { scheduleAutoRecovery(it) }
                     }
                     break
                 }
@@ -653,6 +804,7 @@ class NativeSipEngine(
         when (msg.cseqMethod.uppercase()) {
             "REGISTER" -> handleRegisterResponse(cfg, msg)
             "INVITE" -> handleInviteResponse(cfg, msg)
+            "REFER" -> handleReferResponse(msg)
             "BYE" -> {
                 if (callSession?.callId == msg.callId) {
                     finalizeCall(wasDeclined = false, sipCode = msg.statusCode, detail = "Call ended")
@@ -661,11 +813,35 @@ class NativeSipEngine(
         }
     }
 
+    private fun handleReferResponse(msg: SipMessage) {
+        if (callSession?.callId != msg.callId) return
+        when (msg.statusCode) {
+            200, 202 -> {
+                _activeCall.value = _activeCall.value.copy(
+                    transferState = TransferState.ACCEPTED,
+                    transferStatusDetail = "Transfer accepted by PBX (SIP ${msg.statusCode}). Waiting for transfer completion.",
+                )
+            }
+            in 400..699 -> {
+                val info = SipErrorExplainer.explain(msg.statusCode, msg.reasonPhrase)
+                _activeCall.value = _activeCall.value.copy(
+                    transferState = TransferState.FAILED,
+                    transferStatusDetail = "Transfer rejected (${info.title}): ${info.explanation}",
+                )
+            }
+        }
+    }
+
     private fun handleRegisterResponse(cfg: SipAccountConfig, msg: SipMessage) {
+        val measuredRtt = lastRegisterSentNs?.let { sent ->
+            ((System.nanoTime() - sent) / 1_000_000L).coerceIn(1L, 30_000L)
+        }
         when (msg.statusCode) {
             in 100..199 -> Unit
             200 -> {
                 regAuthRetried = false
+                retryAttemptCount = 0
+                retryJob?.cancel()
                 val negotiatedExpires = msg.expiresSeconds ?: cfg.expiresSeconds
                 if (negotiatedExpires == 0) {
                     _registrationState.value = SipRegistrationState.Unregistered
@@ -678,23 +854,32 @@ class NativeSipEngine(
                     registeredAtMillis = System.currentTimeMillis(),
                     lastResponseCode = 200,
                     publicAddress = _stunMappedAddress.value,
+                    measuredRttMs = measuredRtt,
+                    accountId = cfg.id,
                 )
                 scheduleRegistrationRefresh(cfg, negotiatedExpires)
             }
 
             401, 407 -> {
                 if (regAuthRetried) {
+                    val info = SipErrorExplainer.explain(msg.statusCode, msg.reasonPhrase)
                     _registrationState.value = SipRegistrationState.Failed(
                         responseCode = msg.statusCode,
                         reason = "Authentication rejected (${msg.statusCode} ${msg.reasonPhrase})",
+                        explanation = info.explanation,
+                        recoveryHint = info.recoveryHint,
                     )
                     return
                 }
                 val challenge = SipProtocol.parseDigestChallenge(msg)
                 if (challenge == null || currentPassword.isEmpty()) {
+                    val reason = if (currentPassword.isEmpty()) "SIP password missing" else "Unsupported auth challenge"
+                    val info = SipErrorExplainer.explain(msg.statusCode, reason)
                     _registrationState.value = SipRegistrationState.Failed(
                         responseCode = msg.statusCode,
-                        reason = if (currentPassword.isEmpty()) "SIP password missing" else "Unsupported auth challenge",
+                        reason = reason,
+                        explanation = info.explanation,
+                        recoveryHint = info.recoveryHint,
                     )
                     return
                 }
@@ -708,15 +893,37 @@ class NativeSipEngine(
                     digestUri = "sip:${cfg.domain}",
                 )
                 scope.launch {
+                    lastRegisterSentNs = System.nanoTime()
                     sendRegisterRequest(cfg, authHeader = auth, expires = cfg.expiresSeconds)
                 }
             }
 
             else -> {
+                val reason = msg.reasonPhrase.ifBlank { "Registration failed" }
+                val info = SipErrorExplainer.explain(msg.statusCode, reason)
                 _registrationState.value = SipRegistrationState.Failed(
                     responseCode = msg.statusCode,
-                    reason = msg.reasonPhrase.ifBlank { "Registration failed" },
+                    reason = reason,
+                    explanation = info.explanation,
+                    recoveryHint = info.recoveryHint,
                 )
+                if (msg.statusCode in listOf(408, 500, 503, 504)) {
+                    scheduleAutoRecovery(cfg)
+                }
+            }
+        }
+    }
+
+    private fun scheduleAutoRecovery(cfg: SipAccountConfig) {
+        if (!cfg.enabled || !cfg.autoRegister || currentPassword.isEmpty()) return
+        retryJob?.cancel()
+        val backoffSeconds = (5L * (1L shl retryAttemptCount.coerceAtMost(4))).coerceAtMost(60L)
+        retryAttemptCount++
+        appendLog("NET", "Auto-recovery scheduled in ${backoffSeconds}s (attempt #$retryAttemptCount)")
+        retryJob = scope.launch {
+            delay(backoffSeconds * 1000L)
+            if (isActive && currentConfig?.id == cfg.id && currentConfig?.enabled == true) {
+                register(cfg, currentPassword)
             }
         }
     }
@@ -728,10 +935,15 @@ class NativeSipEngine(
         SipProtocol.extractTag(msg.toHeader)?.let { session.remoteTag = it }
         msg.header("Contact")?.let { session.remoteContactUri = SipProtocol.extractUriFromHeader(it) }
 
+        if (session.measuredRttMs == null && session.inviteSentNs != null) {
+            session.measuredRttMs = ((System.nanoTime() - session.inviteSentNs!!) / 1_000_000L).coerceIn(1L, 30_000L)
+        }
+
         when (msg.statusCode) {
             100 -> {
                 _activeCall.value = _activeCall.value.copy(
                     sipResponseCode = 100,
+                    signalingRttMs = session.measuredRttMs,
                     statusDetail = "Trying...",
                 )
             }
@@ -744,6 +956,7 @@ class NativeSipEngine(
                 _activeCall.value = _activeCall.value.copy(
                     phase = ActiveCallPhase.RINGING_OUTGOING,
                     sipResponseCode = msg.statusCode,
+                    signalingRttMs = session.measuredRttMs,
                     codecName = remoteSdp?.codecName,
                     statusDetail = if (msg.statusCode == 180) "Ringing..." else "Session Progress",
                 )
@@ -768,6 +981,7 @@ class NativeSipEngine(
                     connectedAtMillis = session.connectedAtMillis,
                     codecName = remoteSdp?.codecName ?: _activeCall.value.codecName ?: "PCMU/8000",
                     sipResponseCode = 200,
+                    signalingRttMs = session.measuredRttMs,
                     statusDetail = if (isHold) "On Hold" else "Connected",
                 )
             }
@@ -873,6 +1087,15 @@ class NativeSipEngine(
                 }
             }
 
+            "NOTIFY" -> {
+                val ok = buildSimpleResponse(msg, 200, "OK", callSession?.localTag ?: SipProtocol.newTag())
+                scope.launch { sendRawMessage(ok, "200 OK (NOTIFY)") }
+                if (callSession?.callId == msg.callId && msg.body.contains("SIP/2.0 200", ignoreCase = true)) {
+                    appendLog("SIP", "REFER transfer completed (200 OK sipfrag) — disconnecting transferred leg")
+                    endActiveCall()
+                }
+            }
+
             "ACK" -> {
                 appendLog("SIP", "Dialog ACK confirmed")
             }
@@ -882,6 +1105,7 @@ class NativeSipEngine(
     private fun finalizeCall(wasDeclined: Boolean, sipCode: Int?, detail: String) {
         val session = callSession
         val prevState = _activeCall.value
+        val finalRtp = rtpAudioEngine.stats.value
         rtpAudioEngine.stopSession()
         audioRouteController.releaseVoiceCallAudioFocus()
         callSession = null
@@ -893,8 +1117,11 @@ class NativeSipEngine(
             } else {
                 0L
             }
+            val measuredRtt = session.measuredRttMs
+                ?: (_registrationState.value as? SipRegistrationState.Registered)?.measuredRttMs
             _completedCalls.tryEmit(
                 CompletedSipCallEvent(
+                    callId = session.callId,
                     remoteNumber = prevState.remoteNumber.ifBlank { session.remoteUri },
                     remoteName = prevState.remoteName,
                     direction = session.direction,
@@ -903,6 +1130,11 @@ class NativeSipEngine(
                     wasDeclined = wasDeclined,
                     sipResponseCode = sipCode,
                     routeLabel = prevState.routeLabel,
+                    codec = finalRtp.codec ?: prevState.codecName,
+                    rttMs = measuredRtt,
+                    jitterMs = finalRtp.jitterMs,
+                    packetLossPercent = finalRtp.packetLossPercent,
+                    hadNetworkChangeWarning = session.hadNetworkWarning,
                 )
             )
         }

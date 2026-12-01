@@ -29,6 +29,9 @@
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
+    <!-- Biometric App Lock (Android 9+ / API 28+ BiometricPrompt) -->
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
+
     <!-- Hardware features declared optional so Wi-Fi tablets can still use SIP calling -->
     <uses-feature android:name="android.hardware.telephony" android:required="false" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
@@ -89,6 +92,24 @@
         <receiver
             android:name=".notifications.CallActionReceiver"
             android:exported="false" />
+
+        <!-- Scheduled Local Call-Back Reminder Receiver -->
+        <receiver
+            android:name=".notifications.CallReminderReceiver"
+            android:exported="false" />
+
+        <!-- Optional Home Screen Quick Widget -->
+        <receiver
+            android:name=".widget.SoftphoneQuickWidgetProvider"
+            android:exported="true"
+            android:label="@string/app_short_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/softphone_widget_info" />
+        </receiver>
     </application>
 
 </manifest>

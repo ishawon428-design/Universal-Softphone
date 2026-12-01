@@ -35,6 +35,7 @@ class CallNotificationManager(private val context: Context) {
     }
 
     private var activeRingtone: Ringtone? = null
+    private var lastNotifiedIncomingCallId: String? = null
 
     fun ensureChannels() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
@@ -105,7 +106,13 @@ class CallNotificationManager(private val context: Context) {
         callerNumber: String,
         ringtoneUriString: String?,
         vibrate: Boolean,
+        callId: String = "",
     ) {
+        val dedupKey = callId.ifBlank { callerNumber }
+        if (dedupKey.isNotBlank() && dedupKey == lastNotifiedIncomingCallId) {
+            return
+        }
+        lastNotifiedIncomingCallId = dedupKey
         ensureChannels()
         startRingtoneAndVibration(ringtoneUriString, vibrate)
 
@@ -150,6 +157,7 @@ class CallNotificationManager(private val context: Context) {
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setOngoing(true)
             .setAutoCancel(false)
+            .setOnlyAlertOnce(true)
             .setFullScreenIntent(fullScreenIntent, true)
             .setStyle(NotificationCompat.CallStyle.forIncomingCall(caller, declineIntent, answerIntent))
             .build()
@@ -165,6 +173,7 @@ class CallNotificationManager(private val context: Context) {
     }
 
     fun dismissIncomingCallNotification() {
+        lastNotifiedIncomingCallId = null
         stopRingtoneAndVibration()
         runCatching {
             NotificationManagerCompat.from(context).cancel(NOTIF_ID_INCOMING_CALL)

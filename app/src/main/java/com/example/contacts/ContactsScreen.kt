@@ -30,6 +30,7 @@ import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Contacts
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.MergeType
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Star
@@ -37,6 +38,7 @@ import androidx.compose.material.icons.filled.StarOutline
 import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
@@ -66,6 +68,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.core.data.ContactEntity
 import com.example.core.model.RouteType
 import com.example.core.model.SimSubscriptionInfo
+import com.example.core.model.SipAccountConfig
 import com.example.core.ui.ContactAvatar
 import com.example.core.ui.EmptyStatePanel
 import com.example.core.ui.RouteBadgePill
@@ -79,6 +82,7 @@ import kotlinx.coroutines.launch
 fun ContactsScreen(
     viewModel: ContactsViewModel,
     onCallContact: (ContactEntity) -> Unit,
+    onOpenContactDetail: (Long) -> Unit,
     onShowSnackbar: (String) -> Unit,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -88,6 +92,7 @@ fun ContactsScreen(
 
     var editingContact by remember { mutableStateOf<ContactEntity?>(null) }
     var showEditor by remember { mutableStateOf(false) }
+    var showDuplicatesSheet by remember { mutableStateOf(false) }
 
     val readContactsLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -95,7 +100,7 @@ fun ContactsScreen(
         if (granted) {
             viewModel.importFromDevice(context)
         } else {
-            onShowSnackbar("Contacts permission declined. You can still manage app-local contacts freely.")
+            onShowSnackbar("Contacts permission declined. App-local contacts remain available without device access.")
         }
     }
 
@@ -136,7 +141,7 @@ fun ContactsScreen(
             Spacer(Modifier.height(4.dp))
             SectionHeader(
                 title = "Contacts",
-                subtitle = "${state.filteredContacts.size} contact(s) • Speed dial & per-contact routing",
+                subtitle = "${state.filteredContacts.size} contact(s) • Speed dial, groups & per-contact routing",
                 icon = Icons.Default.Contacts,
                 trailing = {
                     Row {
@@ -144,7 +149,7 @@ fun ContactsScreen(
                             onClick = { readContactsLauncher.launch(Manifest.permission.READ_CONTACTS) },
                             modifier = Modifier.testTag("import_contacts_button"),
                         ) {
-                            Icon(Icons.Default.Upload, contentDescription = "Import device contacts")
+                            Icon(Icons.Default.Upload, contentDescription = "Import device contacts (read-only)")
                         }
                         IconButton(
                             onClick = { vcardExportLauncher.launch("softphone_contacts.vcf") },
@@ -160,7 +165,7 @@ fun ContactsScreen(
             OutlinedTextField(
                 value = state.query,
                 onValueChange = viewModel::setQuery,
-                placeholder = { Text("Search name, T9 digits, phone, or SIP URI") },
+                placeholder = { Text("Search name, T9 digits, phone, SIP URI, or note") },
                 leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
                 singleLine = true,
                 shape = RoundedCornerShape(16.dp),
@@ -168,6 +173,43 @@ fun ContactsScreen(
                     .fillMaxWidth()
                     .testTag("contacts_search_input"),
             )
+
+            // Duplicate Contact Detection Banner
+            if (state.duplicateClusters.isNotEmpty()) {
+                SoftphoneSurfaceCard(
+                    onClick = { showDuplicatesSheet = true },
+                    borderColor = ext.callHold.copy(alpha = 0.65f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("duplicates_banner"),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(Icons.Default.MergeType, contentDescription = null, tint = ext.callHold)
+                            Column {
+                                Text(
+                                    text = "${state.duplicateClusters.size} Potential Duplicate Group(s)",
+                                    style = MaterialTheme.typography.titleSmall,
+                                )
+                                Text(
+                                    text = "Tap to review & safely merge matching contacts",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                        Text("Review", style = MaterialTheme.typography.labelLarge, color = ext.callHold)
+                    }
+                }
+            }
 
             // Contact Groups Filter
             Row(
@@ -185,33 +227,57 @@ fun ContactsScreen(
                 }
             }
 
-            // Favorites Rail
-            if (state.favorites.isNotEmpty() && state.query.isBlank()) {
+            // Favorites & Recent Contacts Strip (when not searching)
+            if (state.query.isBlank() && (state.favorites.isNotEmpty() || state.recentContacts.isNotEmpty())) {
+                val railItems = (state.favorites + state.recentContacts).distinctBy { it.id }.take(10)
                 LazyRow(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    items(state.favorites, key = { "fav_${it.id}" }) { fav ->
+                    items(railItems, key = { "rail_${it.id}" }) { item ->
                         SoftphoneSurfaceCard(
-                            onClick = { onCallContact(fav) },
-                            modifier = Modifier.width(104.dp),
+                            onClick = { onOpenContactDetail(item.id) },
+                            modifier = Modifier.width(114.dp),
                         ) {
                             Column(
                                 horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
                                 ContactAvatar(
-                                    name = fav.name,
-                                    photoUri = fav.photoUri,
-                                    size = 44.dp,
-                                    accentColor = MaterialTheme.colorScheme.primary,
+                                    name = item.name,
+                                    photoUri = item.photoUri,
+                                    size = 42.dp,
+                                    accentColor = if (item.isFavorite) ext.sim2Accent else MaterialTheme.colorScheme.primary,
                                 )
                                 Text(
-                                    text = fav.name,
+                                    text = item.name,
                                     style = MaterialTheme.typography.labelLarge,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Text(
+                                        text = if (item.isFavorite) "Favorite" else "Recent",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    IconButton(
+                                        onClick = { onCallContact(item) },
+                                        modifier = Modifier
+                                            .size(28.dp)
+                                            .testTag("favorite_call_${item.id}"),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Call,
+                                            contentDescription = "Quick call ${item.name}",
+                                            tint = ext.callActive,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -222,7 +288,7 @@ fun ContactsScreen(
                 EmptyStatePanel(
                     icon = Icons.Default.Contacts,
                     title = "No Contacts Added",
-                    description = "Create contacts with phone numbers, SIP URIs, speed dial slots (#1–#9), and per-contact SIM/SIP routing—or optionally import from your device.",
+                    description = "Create contacts with phone numbers, SIP URIs, groups, notes, speed dial slots (#1–#9), and per-contact SIM/SIP routing—or optionally import read-only from your device.",
                     action = {
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             OutlinedButton(
@@ -248,10 +314,7 @@ fun ContactsScreen(
                 ) {
                     items(state.filteredContacts, key = { it.id }) { contact ->
                         SoftphoneSurfaceCard(
-                            onClick = {
-                                editingContact = contact
-                                showEditor = true
-                            },
+                            onClick = { onOpenContactDetail(contact.id) },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag("contact_card_${contact.id}"),
@@ -286,11 +349,15 @@ fun ContactsScreen(
                                             )
                                         }
                                     }
-                                    if (contact.phoneNumber.isNotBlank()) {
+                                    val allPhones = contact.allPhoneNumbers()
+                                    if (allPhones.isNotEmpty()) {
+                                        val extraBadge = if (allPhones.size > 1) " (+${allPhones.size - 1} more)" else ""
                                         Text(
-                                            text = contact.phoneNumber,
+                                            text = "${allPhones.first()}$extraBadge",
                                             style = MaterialTheme.typography.labelMedium,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
                                         )
                                     }
                                     if (contact.sipUri.isNotBlank()) {
@@ -304,9 +371,15 @@ fun ContactsScreen(
                                     }
                                     if (contact.preferredRouteType != null) {
                                         val prefLabel = if (contact.preferredRouteType == RouteType.SIP.name) {
-                                            "Prefers SIP"
+                                            val sipName = state.sipAccounts
+                                                .firstOrNull { it.id == contact.preferredSipAccountId }
+                                                ?.effectiveProfileName
+                                            if (sipName != null) "Prefers SIP • $sipName" else "Prefers SIP"
                                         } else {
-                                            "Prefers SIM"
+                                            val simName = state.activeSims
+                                                .firstOrNull { it.subscriptionId == contact.preferredSimSubscriptionId }
+                                                ?.shortBadge
+                                            if (simName != null) "Prefers $simName" else "Prefers SIM"
                                         }
                                         Text(
                                             text = prefLabel,
@@ -359,6 +432,7 @@ fun ContactsScreen(
         ContactEditorSheet(
             initial = editingContact!!,
             activeSims = state.activeSims,
+            sipAccounts = state.sipAccounts,
             onDismiss = { showEditor = false },
             onSave = { updated ->
                 viewModel.saveContact(updated)
@@ -372,19 +446,72 @@ fun ContactsScreen(
             } else null,
         )
     }
+
+    if (showDuplicatesSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showDuplicatesSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = MaterialTheme.colorScheme.surface,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text("Duplicate Contacts Detected", style = MaterialTheme.typography.titleLarge)
+                Text(
+                    text = "Merging preserves phone numbers, SIP URIs, favorites, speed dials, and notes locally without modifying Android system contacts.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (state.duplicateClusters.isEmpty()) {
+                    Text("No duplicate contacts found.", style = MaterialTheme.typography.bodyMedium)
+                } else {
+                    state.duplicateClusters.forEach { cluster ->
+                        SoftphoneSurfaceCard(modifier = Modifier.fillMaxWidth()) {
+                            Text(cluster.reason, style = MaterialTheme.typography.labelLarge, color = ext.callHold)
+                            Spacer(Modifier.height(4.dp))
+                            Text("Keep primary: ${cluster.primary.name} (${cluster.primary.phoneNumber.ifBlank { cluster.primary.sipUri }})", style = MaterialTheme.typography.bodyMedium)
+                            cluster.duplicates.forEach { dup ->
+                                Text(
+                                    text = "• Merge duplicate: ${dup.name} (${dup.phoneNumber.ifBlank { dup.sipUri }})",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            FilledTonalButton(
+                                onClick = { viewModel.mergeDuplicateCluster(cluster) },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Icon(Icons.Default.MergeType, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Merge Into ${cluster.primary.name}")
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(16.dp))
+            }
+        }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ContactEditorSheet(
+internal fun ContactEditorSheet(
     initial: ContactEntity,
     activeSims: List<SimSubscriptionInfo>,
+    sipAccounts: List<SipAccountConfig>,
     onDismiss: () -> Unit,
     onSave: (ContactEntity) -> Unit,
     onDelete: (() -> Unit)?,
 ) {
     var name by remember { mutableStateOf(initial.name) }
     var phone by remember { mutableStateOf(initial.phoneNumber) }
+    var additionalPhones by remember { mutableStateOf(initial.additionalPhoneNumbers) }
     var sipUri by remember { mutableStateOf(initial.sipUri) }
     var group by remember { mutableStateOf(initial.groupName.ifBlank { "General" }) }
     var isFavorite by remember { mutableStateOf(initial.isFavorite) }
@@ -392,9 +519,9 @@ private fun ContactEditorSheet(
     var photoUri by remember { mutableStateOf(initial.photoUri) }
     var preferredRouteType by remember { mutableStateOf(initial.preferredRouteType) }
     var preferredSimSubId by remember { mutableStateOf(initial.preferredSimSubscriptionId) }
+    var preferredSipAccountId by remember { mutableStateOf(initial.preferredSipAccountId) }
     var notes by remember { mutableStateOf(initial.notes) }
 
-    // Zero-permission Android Photo Picker per Google Play policy
     val photoPickerLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.PickVisualMedia()
     ) { uri ->
@@ -449,10 +576,19 @@ private fun ContactEditorSheet(
             OutlinedTextField(
                 value = phone,
                 onValueChange = { phone = it },
-                label = { Text("Phone Number (International supported)") },
-                placeholder = { Text("+1 555 010 9900") },
+                label = { Text("Primary Phone Number") },
+                placeholder = { Text("+8801711000000") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth().testTag("contact_phone_input"),
+                shape = RoundedCornerShape(14.dp),
+            )
+            OutlinedTextField(
+                value = additionalPhones,
+                onValueChange = { additionalPhones = it },
+                label = { Text("Additional Numbers (Optional, comma-separated)") },
+                placeholder = { Text("+8801811000000, +8801911000000") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth().testTag("contact_additional_phones_input"),
                 shape = RoundedCornerShape(14.dp),
             )
             OutlinedTextField(
@@ -472,6 +608,18 @@ private fun ContactEditorSheet(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(14.dp),
             )
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                listOf("General", "Work", "Family", "Clients", "VIP").forEach { preset ->
+                    FilterChip(
+                        selected = group.equals(preset, ignoreCase = true),
+                        onClick = { group = preset },
+                        label = { Text(preset) },
+                    )
+                }
+            }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -482,7 +630,6 @@ private fun ContactEditorSheet(
                 Switch(checked = isFavorite, onCheckedChange = { isFavorite = it })
             }
 
-            // Speed dial slot 1..9
             Text("Speed Dial Slot (Long-press keypad)", style = MaterialTheme.typography.titleSmall)
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -502,8 +649,8 @@ private fun ContactEditorSheet(
                 }
             }
 
-            // Contact-specific routing preference
-            Text("Preferred Call Route", style = MaterialTheme.typography.titleSmall)
+            // Contact-specific preferred SIM & preferred SIP profile
+            Text("Preferred Call Route (SIM or SIP Profile)", style = MaterialTheme.typography.titleSmall)
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -513,23 +660,40 @@ private fun ContactEditorSheet(
                     onClick = {
                         preferredRouteType = null
                         preferredSimSubId = null
+                        preferredSipAccountId = null
                     },
                     label = { Text("Follow Global") },
                 )
-                FilterChip(
-                    selected = preferredRouteType == RouteType.SIP.name,
-                    onClick = {
-                        preferredRouteType = RouteType.SIP.name
-                        preferredSimSubId = null
-                    },
-                    label = { Text("Always SIP") },
-                )
+                if (sipAccounts.isEmpty()) {
+                    FilterChip(
+                        selected = preferredRouteType == RouteType.SIP.name,
+                        onClick = {
+                            preferredRouteType = RouteType.SIP.name
+                            preferredSimSubId = null
+                            preferredSipAccountId = null
+                        },
+                        label = { Text("Always SIP") },
+                    )
+                } else {
+                    sipAccounts.forEach { profile ->
+                        FilterChip(
+                            selected = preferredRouteType == RouteType.SIP.name && preferredSipAccountId == profile.id,
+                            onClick = {
+                                preferredRouteType = RouteType.SIP.name
+                                preferredSimSubId = null
+                                preferredSipAccountId = profile.id
+                            },
+                            label = { Text("SIP: ${profile.effectiveProfileName}") },
+                        )
+                    }
+                }
                 if (activeSims.isEmpty()) {
                     FilterChip(
                         selected = preferredRouteType == RouteType.SIM.name,
                         onClick = {
                             preferredRouteType = RouteType.SIM.name
                             preferredSimSubId = null
+                            preferredSipAccountId = null
                         },
                         label = { Text("Cellular SIM") },
                     )
@@ -540,6 +704,7 @@ private fun ContactEditorSheet(
                             onClick = {
                                 preferredRouteType = RouteType.SIM.name
                                 preferredSimSubId = sim.subscriptionId
+                                preferredSipAccountId = null
                             },
                             label = { Text("${sim.shortBadge} (${sim.carrierName})") },
                         )
@@ -550,7 +715,7 @@ private fun ContactEditorSheet(
             OutlinedTextField(
                 value = notes,
                 onValueChange = { notes = it },
-                label = { Text("Notes") },
+                label = { Text("Contact Notes") },
                 maxLines = 3,
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(14.dp),
@@ -572,11 +737,12 @@ private fun ContactEditorSheet(
                 }
                 Button(
                     onClick = {
-                        if (name.isNotBlank() && (phone.isNotBlank() || sipUri.isNotBlank())) {
+                        if (name.isNotBlank() && (phone.isNotBlank() || additionalPhones.isNotBlank() || sipUri.isNotBlank())) {
                             onSave(
                                 initial.copy(
                                     name = name.trim(),
                                     phoneNumber = phone.trim(),
+                                    additionalPhoneNumbers = additionalPhones.trim(),
                                     sipUri = sipUri.trim(),
                                     groupName = group.trim().ifBlank { "General" },
                                     isFavorite = isFavorite,
@@ -584,12 +750,13 @@ private fun ContactEditorSheet(
                                     photoUri = photoUri,
                                     preferredRouteType = preferredRouteType,
                                     preferredSimSubscriptionId = preferredSimSubId,
+                                    preferredSipAccountId = preferredSipAccountId,
                                     notes = notes.trim(),
                                 )
                             )
                         }
                     },
-                    enabled = name.isNotBlank() && (phone.isNotBlank() || sipUri.isNotBlank()),
+                    enabled = name.isNotBlank() && (phone.isNotBlank() || additionalPhones.isNotBlank() || sipUri.isNotBlank()),
                     modifier = Modifier.testTag("save_contact_button"),
                 ) {
                     Text("Save Contact")
