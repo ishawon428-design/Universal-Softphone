@@ -1,5 +1,6 @@
 package com.example.firebase
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.util.Log
 import androidx.credentials.ClearCredentialStateRequest
@@ -9,7 +10,6 @@ import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
 import androidx.credentials.exceptions.GetCredentialException
 import androidx.credentials.exceptions.NoCredentialException
-import com.example.R
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
@@ -47,9 +47,13 @@ object FirebaseAuthHelper {
         auth: FirebaseAuth,
     ): Result<FirebaseUser> {
         return try {
-            val webClientId = activityContext.getString(R.string.default_web_client_id)
+            val webClientId = resolveDefaultWebClientId(activityContext)
             if (webClientId.isBlank()) {
-                return Result.failure(IllegalStateException("Google Sign-In is not configured."))
+                return Result.failure(
+                    IllegalStateException(
+                        "Google Sign-In is not configured (missing default_web_client_id from google-services.json)."
+                    )
+                )
             }
             val credentialManager = CredentialManager.create(activityContext)
             val googleOption = GetSignInWithGoogleOption.Builder(webClientId).build()
@@ -98,7 +102,7 @@ object FirebaseAuthHelper {
     ): FirebaseUser? {
         if (auth.currentUser != null) return auth.currentUser
         return try {
-            val webClientId = activityContext.getString(R.string.default_web_client_id)
+            val webClientId = resolveDefaultWebClientId(activityContext)
             if (webClientId.isBlank()) return null
             val credentialManager = CredentialManager.create(activityContext)
             val googleIdOption = GetGoogleIdOption.Builder()
@@ -144,5 +148,23 @@ object FirebaseAuthHelper {
             }
             runCatching { auth.signOut() }
         }
+    }
+
+    /**
+     * Resolves the Web OAuth Client ID (`default_web_client_id`) generated at build time by the
+     * Google Services Gradle plugin from `app/google-services.json` (`oauth_client` with `client_type: 3`).
+     *
+     * Lookup via `resources.getIdentifier` avoids a compile-time `R.string.default_web_client_id`
+     * failure when `MissingGoogleServicesStrategy.WARN` runs in CI without `google-services.json`,
+     * while returning the exact real generated Web Client ID whenever `google-services.json` is present.
+     */
+    @SuppressLint("DiscouragedApi")
+    internal fun resolveDefaultWebClientId(context: Context): String {
+        val res = context.resources
+        val resId = res.getIdentifier("default_web_client_id", "string", context.packageName)
+            .takeIf { it != 0 }
+            ?: res.getIdentifier("default_web_client_id", "string", "com.example")
+        if (resId == 0) return ""
+        return runCatching { context.getString(resId).trim() }.getOrDefault("")
     }
 }

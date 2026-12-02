@@ -567,4 +567,23 @@ class ExampleRobolectricTest {
             db.close()
         }
     }
+
+    @Test
+    fun `firebase auth helper resolves generated default web client id from google services`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val clientId = com.example.firebase.FirebaseAuthHelper.resolveDefaultWebClientId(context)
+        val hasGeneratedRes = context.resources.getIdentifier(
+            "default_web_client_id",
+            "string",
+            context.packageName,
+        ) != 0
+        if (hasGeneratedRes) {
+            assertTrue(
+                "Expected generated Web OAuth Client ID ending in .apps.googleusercontent.com, got: '$clientId'",
+                clientId.endsWith(".apps.googleusercontent.com"),
+            )
+        } else {
+            assertEquals("", clientId)
+        }
+    }
 }
