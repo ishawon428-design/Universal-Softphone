@@ -34,8 +34,10 @@ import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Dialpad
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Headset
+import androidx.compose.material.icons.filled.HighQuality
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.NetworkCheck
@@ -76,6 +78,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.app.UniversalSoftphoneApp
+import com.example.audio.AudioQualityMode
 import com.example.core.model.ActiveCallPhase
 import com.example.core.model.AudioRoute
 import com.example.core.model.CallQualityTier
@@ -94,16 +97,20 @@ import java.util.Locale
 fun InCallScreen(
     viewModel: InCallViewModel,
     onClose: () -> Unit,
+    onOpenPremiumUpgrade: () -> Unit = {},
 ) {
     val call by viewModel.activeCall.collectAsStateWithLifecycle()
     val rtp by viewModel.rtpStats.collectAsStateWithLifecycle()
     val elapsed by viewModel.elapsedSeconds.collectAsStateWithLifecycle()
     val quality by viewModel.liveQuality.collectAsStateWithLifecycle()
     val networkWarning by viewModel.networkChangeWarning.collectAsStateWithLifecycle()
+    val audioQualityState by viewModel.audioQualityState.collectAsStateWithLifecycle()
+    val audioModeFeedback by viewModel.audioModeFeedback.collectAsStateWithLifecycle()
     val ext = LocalSoftphoneColors.current
 
     var showDtmfSheet by remember { mutableStateOf(false) }
     var showAudioSheet by remember { mutableStateOf(false) }
+    var showAudioQualitySheet by remember { mutableStateOf(false) }
     var showTransferDialog by remember { mutableStateOf(false) }
     var showConferenceDialog by remember { mutableStateOf(false) }
 
@@ -175,6 +182,14 @@ fun InCallScreen(
                         modifier = Modifier.testTag("incall_quality_badge"),
                     )
                 }
+                val isUltraActive = audioQualityState.activeMode == AudioQualityMode.ULTRA
+                RouteBadgePill(
+                    label = if (isUltraActive) "Ultra Audio Active" else "Normal Audio",
+                    accentColor = if (isUltraActive) ext.callActive else Color(0xFF94A3B8),
+                    selected = isUltraActive,
+                    icon = if (isUltraActive) Icons.Default.HighQuality else Icons.Default.GraphicEq,
+                    modifier = Modifier.testTag("incall_audio_mode_pill"),
+                )
                 Text(
                     text = when (call.phase) {
                         ActiveCallPhase.DIALING -> "DIALING"
@@ -262,6 +277,49 @@ fun InCallScreen(
                         }
                     }
                 }
+
+                // Non-disruptive notice if Premium expired mid-call and safely downgraded to Normal
+                val downgradeNotice = audioQualityState.downgradeNotice
+                AnimatedVisibility(visible = !downgradeNotice.isNullOrBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = ext.sipAccent.copy(alpha = 0.22f),
+                        border = BorderStroke(1.dp, ext.sipAccent.copy(alpha = 0.6f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("incall_audio_downgrade_banner"),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.GraphicEq,
+                                contentDescription = "Audio mode changed",
+                                tint = ext.sipAccent,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = downgradeNotice.orEmpty(),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.White,
+                                modifier = Modifier.weight(1f),
+                            )
+                            IconButton(
+                                onClick = viewModel::dismissAudioDowngradeNotice,
+                                modifier = Modifier.size(28.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Dismiss audio notice",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        }
+                    }
+                }
             }
 
             // Center Caller Identity + Real RTP & Quality Telemetry Chip
@@ -322,8 +380,10 @@ fun InCallScreen(
                                 color = Color(0xFFE2E8F0),
                             )
                             if (rtp.isMediaActive) {
+                                val jbText = rtp.jitterBufferTargetMs?.let { " • JB ${it}ms" }.orEmpty()
+                                val plcText = if (rtp.plcConcealedFrames > 0) " • PLC ${rtp.plcConcealedFrames}" else ""
                                 Text(
-                                    text = "TX ${rtp.packetsSent} / RX ${rtp.packetsReceived} • Jitter $jitterText • Loss $lossText",
+                                    text = "TX ${rtp.packetsSent} / RX ${rtp.packetsReceived} • Jitter $jitterText • Loss $lossText$jbText$plcText",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = Color(0xFF94A3B8),
                                 )
@@ -456,13 +516,23 @@ fun InCallScreen(
                         )
                     }
 
-                    // Conference Bridge capability pill + End Call CTA
+                    // Audio Quality Selector + End Call CTA + Conference Bridge
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceEvenly,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Spacer(Modifier.width(64.dp))
+                        val isUltra = audioQualityState.activeMode == AudioQualityMode.ULTRA
+                        InCallControlButton(
+                            icon = if (isUltra) Icons.Default.HighQuality else Icons.Default.GraphicEq,
+                            label = if (isUltra) "Ultra Audio" else "Audio Quality",
+                            active = isUltra,
+                            onClick = {
+                                viewModel.clearAudioModeFeedback()
+                                showAudioQualitySheet = true
+                            },
+                            testTag = "incall_audio_quality_button",
+                        )
 
                         Surface(
                             onClick = {
@@ -504,6 +574,22 @@ fun InCallScreen(
                 }
             }
         }
+    }
+
+    if (showAudioQualitySheet) {
+        AudioQualitySelectorSheet(
+            audioState = audioQualityState,
+            rtpStats = rtp,
+            feedbackMessage = audioModeFeedback,
+            onSelectMode = { mode ->
+                viewModel.selectAudioQualityMode(mode)
+            },
+            onUpgradeToPremium = onOpenPremiumUpgrade,
+            onDismiss = {
+                showAudioQualitySheet = false
+                viewModel.clearAudioModeFeedback()
+            },
+        )
     }
 
     if (showDtmfSheet) {
@@ -800,6 +886,7 @@ class IncomingCallActivity : ComponentActivity() {
         val app = application as UniversalSoftphoneApp
         val vm = InCallViewModel(
             sipEngine = app.container.sipEngine,
+            audioQualityManager = app.container.audioQualityManager,
             diagnosticsCollector = app.container.diagnosticsCollector,
             postCallSummary = app.container.lastPostCallSummary,
             onDismissPostCallSummary = app.container::dismissPostCallSummary,

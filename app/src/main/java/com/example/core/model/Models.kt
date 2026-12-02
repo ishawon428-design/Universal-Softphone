@@ -238,6 +238,11 @@ data class RtpStatsSnapshot(
     val packetsLost: Long = 0,
     val jitterMs: Double? = null,
     val srtpActive: Boolean = false,
+    val audioQualityMode: String = "NORMAL",
+    val plcConcealedFrames: Long = 0,
+    val jitterBufferTargetMs: Int? = null,
+    val dspProcessingMicros: Long? = null,
+    val activeDspSummary: String? = null,
 ) {
     val packetLossPercent: Double?
         get() {

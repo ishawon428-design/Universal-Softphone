@@ -1,6 +1,7 @@
 package com.example.app
 
 import android.app.Application
+import com.example.audio.AudioQualityManager
 import com.example.billing.BillingManager
 import com.example.firebase.FirebasePremiumRepository
 import com.example.core.data.CallQualityRecordEntity
@@ -52,8 +53,16 @@ class AppContainer(application: Application) {
     val simDiscoveryManager: SimDiscoveryManager = SimDiscoveryManager(application)
     val cellularCallManager: CellularCallManager = CellularCallManager(application)
     val audioRouteController: AudioRouteController = AudioRouteController(application)
-    val rtpAudioEngine: RtpAudioEngine = RtpAudioEngine(application)
-    val sipEngine: SipEngine = NativeSipEngine(application, audioRouteController, rtpAudioEngine)
+    val audioQualityManager: AudioQualityManager = AudioQualityManager(
+        entitlementFlow = billingManager.entitlementFlow,
+    )
+    val rtpAudioEngine: RtpAudioEngine = RtpAudioEngine(application, audioQualityManager)
+    val sipEngine: SipEngine = NativeSipEngine(
+        context = application,
+        audioRouteController = audioRouteController,
+        rtpAudioEngine = rtpAudioEngine,
+        audioQualityManager = audioQualityManager,
+    )
     val smartCallRouter: SmartCallRouter = SmartCallRouter()
     val callNotificationManager: CallNotificationManager = CallNotificationManager(application)
     val callReminderScheduler: CallReminderScheduler = CallReminderScheduler(application)

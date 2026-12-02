@@ -489,6 +489,11 @@ fun SoftphoneAppShell(
                                 InCallScreen(
                                     viewModel = inCallViewModel,
                                     onClose = { navController.popBackStack() },
+                                    onOpenPremiumUpgrade = {
+                                        navController.navigate(SoftphoneRoutes.PREMIUM_SUBSCRIPTION) {
+                                            launchSingleTop = true
+                                        }
+                                    },
                                 )
                             }
                         }

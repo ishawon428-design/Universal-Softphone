@@ -38,6 +38,7 @@ class SoftphoneViewModelFactory(
 
         modelClass.isAssignableFrom(InCallViewModel::class.java) -> InCallViewModel(
             sipEngine = container.sipEngine,
+            audioQualityManager = container.audioQualityManager,
             diagnosticsCollector = container.diagnosticsCollector,
             postCallSummary = container.lastPostCallSummary,
             onDismissPostCallSummary = container::dismissPostCallSummary,

@@ -9,12 +9,21 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.os.Build
 import androidx.core.content.ContextCompat
+import com.example.audio.AdaptiveJitterBufferAndPlc
+import com.example.audio.AudioQualityManager
+import com.example.audio.AudioQualityMode
+import com.example.audio.DspFrameConfig
+import com.example.audio.G722Codec
+import com.example.audio.SupportedSipCodec
+import com.example.audio.VoiceDspProcessor
 import com.example.core.model.RtpStatsSnapshot
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -27,19 +36,33 @@ import java.security.SecureRandom
 import kotlin.math.abs
 
 /**
- * Genuine RFC 3550 RTP bidirectional voice media engine supporting G.711 PCMU (PT 0),
- * PCMA (PT 8), and RFC 4733 telephone-event DTMF (PT 101).
+ * Genuine RFC 3550 RTP bidirectional voice media engine supporting:
+ * - ITU-T G.722 Wideband (PT 9, 16 kHz PCM / 8 kHz RTP clock per RFC 3551)
+ * - ITU-T G.711 μ-law (PCMU, PT 0, 8 kHz)
+ * - ITU-T G.711 A-law (PCMA, PT 8, 8 kHz)
+ * - RFC 4733 telephone-event DTMF (PT 101)
  *
- * Measures real packet counters, sequence gap packet loss, and RFC 3550 interarrival jitter.
- * Never fabricates statistics.
+ * Integrates Universal Softphone's Dual Audio Engine:
+ * - NORMAL QUALITY (Free): low-overhead pass-through + hardware AEC (when available).
+ * - ULTRA QUALITY (Premium): real-time VoiceDspProcessor (110 Hz wind HPF, anti-duplicated noise suppression,
+ *   voice clarity presence EQ, soft-knee limiter), AdaptiveJitterBufferAndPlc (dynamic jitter absorption +
+ *   pitch-lag overlap-add PLC), low-latency AudioTrack (API 26+), and G.722 16 kHz wideband support.
+ * - Supports seamless mid-call NORMAL <-> ULTRA switching at 20 ms frame boundaries without disconnecting!
+ *
+ * Measures real packet counters, sequence gap packet loss, PLC concealed frames, DSP processing micros,
+ * and RFC 3550 interarrival jitter. Never fabricates statistics.
  */
-class RtpAudioEngine(private val context: Context) {
+class RtpAudioEngine(
+    private val context: Context,
+    private val audioQualityManager: AudioQualityManager? = null,
+) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private var rtpSocket: DatagramSocket? = null
     private var sendJob: Job? = null
     private var receiveJob: Job? = null
+    private var playoutJob: Job? = null
     private var audioRecord: AudioRecord? = null
     private var audioTrack: AudioTrack? = null
 
@@ -66,6 +89,7 @@ class RtpAudioEngine(private val context: Context) {
         _stats.value = RtpStatsSnapshot(
             isMediaActive = false,
             localRtpPort = socket.localPort,
+            audioQualityMode = currentDspConfig().mode.name,
         )
         return socket.localPort
     }
@@ -84,18 +108,37 @@ class RtpAudioEngine(private val context: Context) {
         payloadType = endpoint.payloadType
         dtmfPayloadType = endpoint.telephoneEventPayloadType ?: 101
 
+        val negotiatedCodec = SupportedSipCodec.fromPayloadType(endpoint.payloadType)
+        val pcmSampleRate = negotiatedCodec?.pcmSampleRateHz ?: 8000
+        val rtpClockRate = negotiatedCodec?.rtpClockRateHz ?: 8000
+        val frameSamples = pcmSampleRate / 50 // 160 @ 8kHz, 320 @ 16kHz (20 ms)
+        val rtpTimestampStep = rtpClockRate / 50 // 160 ticks @ 8kHz clock (including G.722 per RFC 3551!)
+        val encodedFrameBytes = 160 // 20 ms payload = 160 bytes for PCMU, PCMA, and G.722 (64 kbps)
+
         val hasMicPerm = ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
 
-        val sampleRate = 8000
-        val frameSamples = 160 // 20ms @ 8kHz
+        audioQualityManager?.updateActiveMediaInfo(
+            codecName = endpoint.codecName,
+            pcmSampleRateHz = pcmSampleRate,
+        )
+
+        val initialConfig = currentDspConfig()
+        val jitterBuffer = AdaptiveJitterBufferAndPlc(
+            sampleRateHz = pcmSampleRate,
+            frameSamples = frameSamples,
+        )
+        val rxDsp = VoiceDspProcessor(pcmSampleRate)
+        val rxG722 = G722Codec()
+        val txG722 = G722Codec()
+        val txDsp = VoiceDspProcessor(pcmSampleRate)
 
         _stats.value = RtpStatsSnapshot(
             isMediaActive = true,
             codec = endpoint.codecName,
-            sampleRateHz = sampleRate,
+            sampleRateHz = pcmSampleRate,
             localRtpPort = socket.localPort,
             remoteEndpoint = "${endpoint.remoteIp}:${endpoint.remotePort}",
             packetsSent = 0,
@@ -103,38 +146,47 @@ class RtpAudioEngine(private val context: Context) {
             packetsLost = 0,
             jitterMs = null,
             srtpActive = false,
+            audioQualityMode = initialConfig.mode.name,
+            plcConcealedFrames = 0,
+            jitterBufferTargetMs = jitterBuffer.targetDelayMs,
+            dspProcessingMicros = null,
+            activeDspSummary = audioQualityManager?.state?.value?.runtimeStatus?.buildActiveModulesSummary(),
         )
 
-        // Start AudioTrack playback + RTP receiver loop
+        // Build AudioTrack (using PERFORMANCE_MODE_LOW_LATENCY on Android 8+ / API 26+)
+        val minPlayBuf = AudioTrack.getMinBufferSize(
+            pcmSampleRate,
+            AudioFormat.CHANNEL_OUT_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        ).coerceAtLeast(frameSamples * 4)
+
+        val track = runCatching {
+            val builder = AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(pcmSampleRate)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build()
+                )
+                .setBufferSizeInBytes(minPlayBuf)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+            }
+            builder.build()
+        }.getOrNull()
+        audioTrack = track
+        runCatching { track?.play() }
+
+        // 1. RTP UDP Receiver Loop -> Decodes (G.722 / PCMU / PCMA) & feeds Adaptive Jitter Buffer
         receiveJob = scope.launch {
-            val minPlayBuf = AudioTrack.getMinBufferSize(
-                sampleRate,
-                AudioFormat.CHANNEL_OUT_MONO,
-                AudioFormat.ENCODING_PCM_16BIT
-            ).coerceAtLeast(frameSamples * 4)
-
-            val track = runCatching {
-                AudioTrack.Builder()
-                    .setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                            .build()
-                    )
-                    .setAudioFormat(
-                        AudioFormat.Builder()
-                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                            .setSampleRate(sampleRate)
-                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                            .build()
-                    )
-                    .setBufferSizeInBytes(minPlayBuf)
-                    .setTransferMode(AudioTrack.MODE_STREAM)
-                    .build()
-            }.getOrNull()
-            audioTrack = track
-            runCatching { track?.play() }
-
             val rxBuf = ByteArray(1500)
             var lastSeq: Int? = null
             var lastTransitSamples: Double? = null
@@ -158,7 +210,7 @@ class RtpAudioEngine(private val context: Context) {
                         ((rxBuf[6].toLong() and 0xFF) shl 8) or
                         (rxBuf[7].toLong() and 0xFF)
 
-                    // Real sequence loss tracking
+                    // Real 16-bit wrapping sequence loss tracking
                     val prev = lastSeq
                     if (prev != null) {
                         val delta = (seq - prev) and 0xFFFF
@@ -169,33 +221,56 @@ class RtpAudioEngine(private val context: Context) {
                     lastSeq = seq
                     rxCount++
 
-                    // RFC 3550 real interarrival jitter calculation
-                    val arrivalSamples = (System.nanoTime() / 1_000_000.0) * (sampleRate / 1000.0)
-                    val transit = arrivalSamples - ts.toDouble()
+                    // RFC 3550 real interarrival jitter calculation (using RTP clock rate)
+                    val arrivalTicks = (System.nanoTime() / 1_000_000.0) * (rtpClockRate / 1000.0)
+                    val transit = arrivalTicks - ts.toDouble()
                     val prevTransit = lastTransitSamples
                     if (prevTransit != null) {
                         val d = abs(transit - prevTransit)
                         jitterSamples += (d - jitterSamples) / 16.0
                     }
                     lastTransitSamples = transit
+                    val measuredJitterMs = jitterSamples / (rtpClockRate / 1000.0)
+
+                    val liveConfig = currentDspConfig()
+                    jitterBuffer.updateJitterEstimate(measuredJitterMs, liveConfig.mode)
 
                     if (rxCount % 10 == 0L || rxCount == 1L) {
                         _stats.value = _stats.value.copy(
                             packetsReceived = rxCount,
                             packetsLost = lostCount,
-                            jitterMs = (jitterSamples / (sampleRate / 1000.0)),
+                            jitterMs = measuredJitterMs,
+                            audioQualityMode = liveConfig.mode.name,
+                            plcConcealedFrames = jitterBuffer.totalPlcConcealedFrames,
+                            jitterBufferTargetMs = jitterBuffer.targetDelayMs,
+                            activeDspSummary = audioQualityManager?.state?.value?.runtimeStatus?.buildActiveModulesSummary(),
                         )
                     }
 
-                    if (!isOnHold && track != null && (pt == 0 || pt == 8)) {
+                    if (!isOnHold && track != null) {
                         val payloadLen = packet.length - 12
-                        val pcm = ShortArray(payloadLen)
-                        if (pt == 0) {
-                            for (i in 0 until payloadLen) pcm[i] = G711Codec.ulawToLinear(rxBuf[12 + i])
-                        } else {
-                            for (i in 0 until payloadLen) pcm[i] = G711Codec.alawToLinear(rxBuf[12 + i])
+                        val decodedPcm: ShortArray? = when (pt) {
+                            9 -> {
+                                // G.722 wideband: 1 byte -> 2 PCM16 samples @ 16 kHz
+                                val out = ShortArray(payloadLen * 2)
+                                rxG722.decode(rxBuf, 12, payloadLen, out)
+                                out
+                            }
+                            0 -> {
+                                val out = ShortArray(payloadLen)
+                                for (i in 0 until payloadLen) out[i] = G711Codec.ulawToLinear(rxBuf[12 + i])
+                                out
+                            }
+                            8 -> {
+                                val out = ShortArray(payloadLen)
+                                for (i in 0 until payloadLen) out[i] = G711Codec.alawToLinear(rxBuf[12 + i])
+                                out
+                            }
+                            else -> null
                         }
-                        runCatching { track.write(pcm, 0, pcm.size) }
+                        if (decodedPcm != null) {
+                            jitterBuffer.pushPacket(seq, decodedPcm)
+                        }
                     }
                 } catch (_: Exception) {
                     // Timeout or socket closed
@@ -203,11 +278,34 @@ class RtpAudioEngine(private val context: Context) {
             }
         }
 
-        // Start AudioRecord capture + RTP sender loop (only if RECORD_AUDIO granted)
+        // 2. Paced 20 ms Playout Loop -> Pulls ordered frames / runs Pitch-Lag PLC -> AudioTrack
+        playoutJob = scope.launch {
+            var nextTickNs = System.nanoTime()
+            val framePeriodNs = 20_000_000L // 20 ms
+            while (isActive && !socket.isClosed) {
+                nextTickNs += framePeriodNs
+                val sleepMs = (nextTickNs - System.nanoTime()) / 1_000_000L
+                if (sleepMs > 0L) {
+                    delay(sleepMs)
+                } else if (sleepMs < -100L) {
+                    // Resync playout clock if thread experienced OS scheduling pause
+                    nextTickNs = System.nanoTime()
+                }
+
+                if (isOnHold || track == null) continue
+
+                val liveConfig = currentDspConfig()
+                val playout = jitterBuffer.popNextFrame(liveConfig.mode) ?: continue
+                rxDsp.processRxFrame(playout.pcm, playout.pcm.size, liveConfig.mode)
+                runCatching { track.write(playout.pcm, 0, playout.pcm.size) }
+            }
+        }
+
+        // 3. AudioRecord Capture + Real-Time DSP + Codec Encode + RTP Sender Loop
         if (hasMicPerm) {
             sendJob = scope.launch {
                 val minRecBuf = AudioRecord.getMinBufferSize(
-                    sampleRate,
+                    pcmSampleRate,
                     AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT
                 ).coerceAtLeast(frameSamples * 4)
@@ -215,7 +313,7 @@ class RtpAudioEngine(private val context: Context) {
                 val recorder = runCatching {
                     AudioRecord(
                         MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                        sampleRate,
+                        pcmSampleRate,
                         AudioFormat.CHANNEL_IN_MONO,
                         AudioFormat.ENCODING_PCM_16BIT,
                         minRecBuf
@@ -223,13 +321,19 @@ class RtpAudioEngine(private val context: Context) {
                 }.getOrNull()
                 audioRecord = recorder
                 if (recorder?.state == AudioRecord.STATE_INITIALIZED) {
+                    // Attach Android hardware AudioEffects (AEC / NS / AGC) cleanly to this audio session
+                    audioQualityManager?.attachToRecordingSession(
+                        audioSessionId = recorder.audioSessionId,
+                        codecName = endpoint.codecName,
+                        pcmSampleRateHz = pcmSampleRate,
+                    )
                     runCatching { recorder.startRecording() }
                 } else {
                     return@launch
                 }
 
                 val pcmBuf = ShortArray(frameSamples)
-                val rtpPacketBuf = ByteArray(12 + frameSamples)
+                val rtpPacketBuf = ByteArray(12 + encodedFrameBytes.coerceAtLeast(frameSamples))
                 var txCount = 0L
 
                 while (isActive && !socket.isClosed) {
@@ -238,26 +342,55 @@ class RtpAudioEngine(private val context: Context) {
 
                     if (isOnHold) continue
 
+                    // Read live mode/DSP config atomically at frame boundary (enables glitch-free mid-call switch!)
+                    val liveConfig = currentDspConfig()
+                    val dspMicros = if (!isMuted) {
+                        txDsp.processTxFrame(pcmBuf, read, liveConfig)
+                    } else {
+                        pcmBuf.fill(0, 0, read)
+                        0L
+                    }
+
                     val seq = sequenceNumber and 0xFFFF
                     sequenceNumber = (sequenceNumber + 1) and 0xFFFF
                     val ts = rtpTimestamp
-                    rtpTimestamp += read
+                    rtpTimestamp += if (payloadType == 9) (read / 2).toLong() else read.toLong()
 
                     writeRtpHeader(rtpPacketBuf, payloadType, seq, ts, ssrc, marker = false)
-                    for (i in 0 until read) {
-                        val sample: Short = if (isMuted) 0 else pcmBuf[i]
-                        rtpPacketBuf[12 + i] = if (payloadType == 8) {
-                            G711Codec.linearToAlaw(sample)
-                        } else {
-                            G711Codec.linearToUlaw(sample)
+                    val payloadBytesWritten = when (payloadType) {
+                        9 -> {
+                            // G.722 wideband: 320 PCM samples -> 160 encoded bytes
+                            val evenRead = read and 0xFFFFFFFE.toInt()
+                            txG722.encode(pcmBuf, evenRead, rtpPacketBuf, 12)
+                        }
+                        8 -> {
+                            for (i in 0 until read) {
+                                rtpPacketBuf[12 + i] = G711Codec.linearToAlaw(pcmBuf[i])
+                            }
+                            read
+                        }
+                        else -> {
+                            for (i in 0 until read) {
+                                rtpPacketBuf[12 + i] = G711Codec.linearToUlaw(pcmBuf[i])
+                            }
+                            read
                         }
                     }
 
                     runCatching {
-                        socket.send(DatagramPacket(rtpPacketBuf, 12 + read, targetAddr, remotePort))
+                        socket.send(
+                            DatagramPacket(rtpPacketBuf, 12 + payloadBytesWritten, targetAddr, remotePort)
+                        )
                         txCount++
                         if (txCount % 10 == 0L || txCount == 1L) {
-                            _stats.value = _stats.value.copy(packetsSent = txCount)
+                            _stats.value = _stats.value.copy(
+                                packetsSent = txCount,
+                                audioQualityMode = liveConfig.mode.name,
+                                dspProcessingMicros = dspMicros,
+                                jitterBufferTargetMs = jitterBuffer.targetDelayMs,
+                                plcConcealedFrames = jitterBuffer.totalPlcConcealedFrames,
+                                activeDspSummary = audioQualityManager?.state?.value?.runtimeStatus?.buildActiveModulesSummary(),
+                            )
                         }
                     }
                 }
@@ -314,14 +447,23 @@ class RtpAudioEngine(private val context: Context) {
         isOnHold = false
         remoteAddress = null
         remotePort = 0
-        _stats.value = RtpStatsSnapshot()
+        _stats.value = RtpStatsSnapshot(
+            audioQualityMode = currentDspConfig().mode.name,
+        )
     }
+
+    private fun currentDspConfig(): DspFrameConfig =
+        audioQualityManager?.currentDspFrameConfig() ?: DspFrameConfig(mode = AudioQualityMode.NORMAL)
 
     private fun stopMediaLoops() {
         sendJob?.cancel()
         sendJob = null
         receiveJob?.cancel()
         receiveJob = null
+        playoutJob?.cancel()
+        playoutJob = null
+        // Release all Android hardware AudioEffect handles before releasing AudioRecord
+        audioQualityManager?.releaseSessionEffects()
         runCatching { audioRecord?.stop() }
         runCatching { audioRecord?.release() }
         audioRecord = null

@@ -66,6 +66,10 @@ enum class PremiumFeature(
         label = "Extended Call Quality Analytics",
         description = "Long-term quality archive and enterprise diagnostic exports",
     ),
+    ULTRA_AUDIO_ENGINE(
+        label = "Ultra Quality SIP Audio Engine",
+        description = "G.722 16 kHz wideband voice, noise suppression, voice clarity EQ, adaptive jitter buffer, and PLC",
+    ),
 }
 
 data class BusinessCustomerProfile(

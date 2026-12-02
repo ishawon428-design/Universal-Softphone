@@ -5,6 +5,8 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import com.example.audio.AudioQualityManager
+import com.example.audio.SupportedSipCodec
 import com.example.core.model.ActiveCallPhase
 import com.example.core.model.ActiveCallState
 import com.example.core.model.AudioRoute
@@ -129,9 +131,10 @@ class NativeSipEngine(
     private val context: Context,
     private val audioRouteController: AudioRouteController,
     private val rtpAudioEngine: RtpAudioEngine,
+    private val audioQualityManager: AudioQualityManager? = null,
 ) : SipEngine {
 
-    override val engineName: String = "RFC 3261 Native Kotlin SIP + G.711 RTP Engine"
+    override val engineName: String = "RFC 3261 Native Kotlin SIP + G.722/G.711 Dual Audio RTP Engine"
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -417,7 +420,9 @@ class NativeSipEngine(
             audioRouteController.acquireVoiceCallAudioFocus()
 
             val sdpIp = _stunMappedAddress.value?.substringBefore(":") ?: localSignalingIp
-            val sdpAnswer = SipProtocol.buildSdpOffer(sdpIp, localRtpPort, "sendrecv")
+            val preferredCodecs = audioQualityManager?.preferredCodecsForNewCall()
+                ?: SupportedSipCodec.NORMAL_PREFERENCE
+            val sdpAnswer = SipProtocol.buildSdpOffer(sdpIp, localRtpPort, "sendrecv", preferredCodecs)
             val toWithTag = if (invite.toHeader.contains("tag=", ignoreCase = true)) {
                 invite.toHeader
             } else {
@@ -948,7 +953,8 @@ class NativeSipEngine(
                 )
             }
             180, 183 -> {
-                val remoteSdp = SipProtocol.parseSdp(msg.body)
+                val preferWideband = audioQualityManager?.shouldPreferWideband() == true
+                val remoteSdp = SipProtocol.parseSdp(msg.body, preferWideband = preferWideband)
                 if (remoteSdp != null) {
                     session.remoteSdp = remoteSdp
                     rtpAudioEngine.startSession(remoteSdp)
@@ -966,7 +972,8 @@ class NativeSipEngine(
                 val ack = buildAckRequest(cfg, session)
                 scope.launch { sendRawMessage(ack, "ACK ${session.remoteUri}") }
 
-                val remoteSdp = SipProtocol.parseSdp(msg.body)
+                val preferWideband = audioQualityManager?.shouldPreferWideband() == true
+                val remoteSdp = SipProtocol.parseSdp(msg.body, preferWideband = preferWideband)
                 if (remoteSdp != null) {
                     session.remoteSdp = remoteSdp
                     rtpAudioEngine.startSession(remoteSdp)
@@ -1034,7 +1041,8 @@ class NativeSipEngine(
                 val remoteUri = SipProtocol.extractUriFromHeader(msg.fromHeader)
                 val remoteDisplay = SipProtocol.extractDisplayNameFromHeader(msg.fromHeader)
                 val remoteNumber = SipProtocol.extractUserFromUri(remoteUri).ifBlank { remoteUri }
-                val remoteSdp = SipProtocol.parseSdp(msg.body)
+                val preferWideband = audioQualityManager?.shouldPreferWideband() == true
+                val remoteSdp = SipProtocol.parseSdp(msg.body, preferWideband = preferWideband)
 
                 val session = SipCallSession(
                     callId = msg.callId,
@@ -1201,7 +1209,9 @@ class NativeSipEngine(
         val branch = SipProtocol.newBranch()
         session.lastInviteBranch = branch
 
-        val sdp = SipProtocol.buildSdpOffer(contactHost, session.localRtpPort, sdpDirection)
+        val preferredCodecs = audioQualityManager?.preferredCodecsForNewCall()
+            ?: SupportedSipCodec.NORMAL_PREFERENCE
+        val sdp = SipProtocol.buildSdpOffer(contactHost, session.localRtpPort, sdpDirection, preferredCodecs)
         val aor = "sip:${config.username}@${config.domain}"
         val toLine = if (session.remoteTag != null) {
             "<${session.remoteUri}>;tag=${session.remoteTag}"

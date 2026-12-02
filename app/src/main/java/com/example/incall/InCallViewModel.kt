@@ -2,6 +2,10 @@ package com.example.incall
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.audio.AudioQualityManager
+import com.example.audio.AudioQualityMode
+import com.example.audio.AudioQualityState
+import com.example.audio.ModeSwitchResult
 import com.example.core.model.ActiveCallPhase
 import com.example.core.model.ActiveCallState
 import com.example.core.model.AudioRoute
@@ -20,6 +24,7 @@ import kotlinx.coroutines.launch
 
 class InCallViewModel(
     private val sipEngine: SipEngine,
+    private val audioQualityManager: AudioQualityManager,
     private val diagnosticsCollector: NetworkDiagnosticsCollector,
     val postCallSummary: StateFlow<PostCallQualitySummary?>,
     private val onDismissPostCallSummary: () -> Unit,
@@ -28,6 +33,10 @@ class InCallViewModel(
     val activeCall: StateFlow<ActiveCallState> = sipEngine.activeCall
     val rtpStats: StateFlow<RtpStatsSnapshot> = sipEngine.rtpStats
     val networkChangeWarning: StateFlow<String?> = sipEngine.networkChangeWarning
+    val audioQualityState: StateFlow<AudioQualityState> = audioQualityManager.state
+
+    private val _audioModeFeedback = MutableStateFlow<String?>(null)
+    val audioModeFeedback: StateFlow<String?> = _audioModeFeedback.asStateFlow()
 
     private val _elapsedSeconds = MutableStateFlow(0L)
     val elapsedSeconds: StateFlow<Long> = _elapsedSeconds.asStateFlow()
@@ -65,6 +74,29 @@ class InCallViewModel(
                 delay(1000L)
             }
         }
+    }
+
+    fun selectAudioQualityMode(mode: AudioQualityMode): ModeSwitchResult {
+        val result = audioQualityManager.selectMode(
+            requestedMode = mode,
+            isCallActive = activeCall.value.isActive,
+        )
+        _audioModeFeedback.value = when (result) {
+            is ModeSwitchResult.Applied -> result.midCallCodecNote ?: when (result.mode) {
+                AudioQualityMode.NORMAL -> "Switched to Normal Quality (Free) without interrupting the call."
+                AudioQualityMode.ULTRA -> "Ultra Quality Audio active on this SIP call."
+            }
+            is ModeSwitchResult.RequiresPremium -> result.reason
+        }
+        return result
+    }
+
+    fun clearAudioModeFeedback() {
+        _audioModeFeedback.value = null
+    }
+
+    fun dismissAudioDowngradeNotice() {
+        audioQualityManager.dismissDowngradeNotice()
     }
 
     fun answer() = sipEngine.answerIncomingCall()

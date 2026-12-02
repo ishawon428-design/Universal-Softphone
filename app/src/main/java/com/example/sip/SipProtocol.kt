@@ -1,5 +1,6 @@
 package com.example.sip
 
+import com.example.audio.SupportedSipCodec
 import java.security.MessageDigest
 import java.util.UUID
 
@@ -169,7 +170,10 @@ object SipProtocol {
         localIp: String,
         localRtpPort: Int,
         direction: String = "sendrecv",
+        preferredCodecs: List<SupportedSipCodec> = SupportedSipCodec.NORMAL_PREFERENCE,
     ): String {
+        val codecs = preferredCodecs.ifEmpty { SupportedSipCodec.NORMAL_PREFERENCE }.distinct()
+        val payloadList = codecs.joinToString(" ") { it.payloadType.toString() }
         val sessionId = System.currentTimeMillis() / 1000L
         return buildString {
             append("v=0\r\n")
@@ -177,9 +181,10 @@ object SipProtocol {
             append("s=Universal Softphone Session\r\n")
             append("c=IN IP4 $localIp\r\n")
             append("t=0 0\r\n")
-            append("m=audio $localRtpPort RTP/AVP 0 8 101\r\n")
-            append("a=rtpmap:0 PCMU/8000\r\n")
-            append("a=rtpmap:8 PCMA/8000\r\n")
+            append("m=audio $localRtpPort RTP/AVP $payloadList 101\r\n")
+            codecs.forEach { codec ->
+                append("a=rtpmap:${codec.payloadType} ${codec.sdpRtpmap}\r\n")
+            }
             append("a=rtpmap:101 telephone-event/8000\r\n")
             append("a=fmtp:101 0-16\r\n")
             append("a=ptime:20\r\n")
@@ -187,7 +192,10 @@ object SipProtocol {
         }
     }
 
-    fun parseSdp(sdp: String): SdpMediaEndpoint? {
+    fun parseSdp(
+        sdp: String,
+        preferWideband: Boolean = false,
+    ): SdpMediaEndpoint? {
         if (sdp.isBlank()) return null
         val lines = sdp.replace("\r\n", "\n").split("\n").map { it.trim() }
         var connectionIp: String? = null
@@ -227,14 +235,27 @@ object SipProtocol {
 
         val ip = connectionIp ?: return null
         val port = audioPort ?: return null
-        val chosenPt = when {
-            0 in offeredPayloads -> 0
-            8 in offeredPayloads -> 8
-            else -> offeredPayloads.firstOrNull() ?: 0
+
+        // Negotiate ONLY mutually supported codecs (never force an unsupported codec)
+        val chosenPt = if (preferWideband) {
+            when {
+                9 in offeredPayloads -> 9
+                8 in offeredPayloads -> 8
+                0 in offeredPayloads -> 0
+                else -> offeredPayloads.firstOrNull() ?: 0
+            }
+        } else {
+            when {
+                0 in offeredPayloads -> 0
+                8 in offeredPayloads -> 8
+                9 in offeredPayloads -> 9
+                else -> offeredPayloads.firstOrNull() ?: 0
+            }
         }
         val codecName = when (chosenPt) {
-            0 -> "PCMU/8000 (G.711u)"
-            8 -> "PCMA/8000 (G.711a)"
+            9 -> SupportedSipCodec.G722.displayName
+            0 -> SupportedSipCodec.PCMU.displayName
+            8 -> SupportedSipCodec.PCMA.displayName
             else -> rtpmap[chosenPt] ?: "PT $chosenPt"
         }
 
