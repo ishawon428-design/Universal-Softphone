@@ -1,120 +1,158 @@
 package com.example.billing
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.core.data.PurchaseHistoryEntity
 import com.example.core.security.SecureCredentialStore
+import com.example.firebase.AdminCreditRow
+import com.example.firebase.ControlRoomDashboardMetrics
+import com.example.firebase.FirebaseAuthHelper
+import com.example.firebase.FirebasePremiumRepository
+import com.example.firebase.FirebaseRedemptionHistoryDoc
+import com.example.firebase.FirebaseUserProfileDoc
+import com.example.firebase.FirestoreErrorHandler
+import com.example.firebase.FirestoreStreamResult
+import com.example.firebase.GeneratedCreditItem
+import com.google.firebase.auth.FirebaseUser
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 data class SubscriptionUiState(
-    val backendBaseUrl: String = "",
+    val signedInUid: String? = null,
+    val signedInEmail: String? = null,
+    val signedInDisplayName: String? = null,
     val deviceId: String = "",
     val plans: List<SubscriptionPlanDto> = DefaultSubscriptionCatalog.plans,
-    val plansSyncedFromServer: Boolean = false,
+    val plansSyncedFromFirebase: Boolean = false,
     val paymentConfig: BkashPaymentConfig = BkashPaymentConfig(),
     val entitlement: LicenseEntitlement = LicenseEntitlement(),
     val serverSubscription: ServerSubscriptionDto? = null,
     val purchaseHistory: List<PurchaseHistoryEntity> = emptyList(),
+    val redemptionHistory: List<FirebaseRedemptionHistoryDoc> = emptyList(),
     val submittedOrders: List<PaymentOrderDto> = emptyList(),
     val isLoading: Boolean = false,
+    val isSigningIn: Boolean = false,
     val statusBanner: String? = null,
     val errorBanner: String? = null,
-)
+) {
+    val isSignedIn: Boolean get() = !signedInUid.isNullOrBlank()
+}
 
-data class AdminPanelUiState(
-    val isAuthenticated: Boolean = false,
-    val sessionExpiresAtMillis: Long = 0L,
+data class ControlRoomUiState(
+    val isAdminVerified: Boolean = false,
+    val adminEmail: String = "",
+    val adminRole: String = "",
     val isLoading: Boolean = false,
-    val bootstrapStatus: AdminBootstrapStatus? = null,
+    val isCheckingAuth: Boolean = false,
     val authError: String? = null,
-    val dashboard: AdminDashboardSummary = AdminDashboardSummary(),
+    val failedAttemptCount: Int = 0,
+    val lockedUntilMillis: Long = 0L,
+    val metrics: ControlRoomDashboardMetrics = ControlRoomDashboardMetrics(),
     val plans: List<SubscriptionPlanDto> = DefaultSubscriptionCatalog.plans,
-    val payments: List<PaymentOrderDto> = emptyList(),
-    val codes: List<ActivationCodeDto> = emptyList(),
+    val codes: List<AdminCreditRow> = emptyList(),
     val subscriptions: List<ServerSubscriptionDto> = emptyList(),
+    val users: List<FirebaseUserProfileDoc> = emptyList(),
+    val orders: List<PaymentOrderDto> = emptyList(),
+    val redemptions: List<FirebaseRedemptionHistoryDoc> = emptyList(),
     val auditLogs: List<AuditLogDto> = emptyList(),
-    val lastGeneratedCode: ActivationCodeDto? = null,
+    val lastGeneratedBatch: List<GeneratedCreditItem> = emptyList(),
 )
 
 /**
- * Coordinates the Premium Subscription (bKash manual payment + server-validated activation codes)
- * and the Private Admin Panel.
+ * Coordinates the Firebase-automated Premium Activation system for ordinary users
+ * and the hidden server-verified Administrator Control Room.
  *
- * Security design:
- * - Admin bearer session token is held strictly in memory and cleared on logout/expiry.
- * - No hardcoded passwords or offline activation code bypasses.
- * - Submitting a bKash order NEVER unlocks Premium until an admin approves and issues a code.
+ * Security invariants:
+ * - Zero hardcoded passwords or admin secrets in client code.
+ * - Zero user-facing server URL or Firebase configuration inputs.
+ * - Firestore reads/writes are strictly gated behind Google Sign-In (`currentUser != null`).
+ * - Admin Control Room access is verified server-side via Cloud Firestore Security Rules.
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class SubscriptionViewModel(
     private val billingManager: BillingManager,
     private val credentialStore: SecureCredentialStore,
-    private val apiClient: SubscriptionApiClient = SubscriptionApiClient(),
+    private val firebaseRepository: FirebasePremiumRepository,
 ) : ViewModel() {
 
+    private val _authUser = MutableStateFlow<FirebaseUser?>(firebaseRepository.currentUser())
     private val _deviceId = MutableStateFlow("")
     private val _plans = MutableStateFlow(DefaultSubscriptionCatalog.plans)
-    private val _plansSyncedFromServer = MutableStateFlow(false)
+    private val _plansSynced = MutableStateFlow(false)
     private val _paymentConfig = MutableStateFlow(BkashPaymentConfig())
     private val _serverSub = MutableStateFlow<ServerSubscriptionDto?>(null)
     private val _submittedOrders = MutableStateFlow<List<PaymentOrderDto>>(emptyList())
+    private val _redemptionHistory = MutableStateFlow<List<FirebaseRedemptionHistoryDoc>>(emptyList())
     private val _isLoading = MutableStateFlow(false)
+    private val _isSigningIn = MutableStateFlow(false)
     private val _statusBanner = MutableStateFlow<String?>(null)
     private val _errorBanner = MutableStateFlow<String?>(null)
 
-    private var adminSessionToken: String? = null
-    private val _adminState = MutableStateFlow(AdminPanelUiState())
-    val adminState: StateFlow<AdminPanelUiState> = _adminState
+    private val _controlRoomState = MutableStateFlow(ControlRoomUiState())
+    val controlRoomState: StateFlow<ControlRoomUiState> = _controlRoomState.asStateFlow()
 
-    private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 16)
+    private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 24)
     val messages: SharedFlow<String> = _messages.asSharedFlow()
 
-    private val catalogFlow = combine(
+    private val authSliceFlow = combine(
+        _authUser,
         _deviceId,
         _plans,
-        _plansSyncedFromServer,
+        _plansSynced,
         _paymentConfig,
-        _serverSub,
-    ) { devId, plans, synced, payCfg, srvSub ->
-        CatalogSlice(devId, plans, synced, payCfg, srvSub)
+    ) { user, devId, plans, synced, payCfg ->
+        AuthCatalogSlice(user, devId, plans, synced, payCfg)
     }
 
-    private val opsFlow = combine(
+    private val dataSliceFlow = combine(
+        _serverSub,
         _submittedOrders,
+        _redemptionHistory,
         _isLoading,
-        _statusBanner,
-        _errorBanner,
-    ) { orders, loading, status, error ->
-        OpsSlice(orders, loading, status, error)
+        _isSigningIn,
+    ) { sub, orders, history, loading, signingIn ->
+        DataOpsSlice(sub, orders, history, loading, signingIn)
     }
+
+    private val bannerSliceFlow = combine(_statusBanner, _errorBanner) { status, err -> status to err }
 
     val uiState: StateFlow<SubscriptionUiState> = combine(
         billingManager.entitlementFlow,
         billingManager.purchaseHistoryFlow,
-        catalogFlow,
-        opsFlow,
-    ) { entitlement, history, catalog, ops ->
+        authSliceFlow,
+        dataSliceFlow,
+        bannerSliceFlow,
+    ) { entitlement, localHistory, authCatalog, dataOps, banners ->
         SubscriptionUiState(
-            backendBaseUrl = entitlement.verificationEndpoint,
-            deviceId = catalog.deviceId,
-            plans = catalog.plans,
-            plansSyncedFromServer = catalog.plansSyncedFromServer,
-            paymentConfig = catalog.paymentConfig,
+            signedInUid = authCatalog.user?.uid,
+            signedInEmail = authCatalog.user?.email,
+            signedInDisplayName = authCatalog.user?.displayName,
+            deviceId = authCatalog.deviceId,
+            plans = authCatalog.plans,
+            plansSyncedFromFirebase = authCatalog.plansSynced,
+            paymentConfig = authCatalog.paymentConfig,
             entitlement = entitlement,
-            serverSubscription = catalog.serverSub,
-            purchaseHistory = history,
-            submittedOrders = ops.orders,
-            isLoading = ops.isLoading,
-            statusBanner = ops.statusBanner,
-            errorBanner = ops.errorBanner,
+            serverSubscription = dataOps.serverSub,
+            purchaseHistory = localHistory,
+            redemptionHistory = dataOps.redemptions,
+            submittedOrders = dataOps.orders,
+            isLoading = dataOps.isLoading,
+            isSigningIn = dataOps.isSigningIn,
+            statusBanner = banners.first,
+            errorBanner = banners.second,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -124,110 +162,239 @@ class SubscriptionViewModel(
 
     init {
         viewModelScope.launch {
-            val id = credentialStore.getOrCreateInstallDeviceId()
-            _deviceId.value = id
-            val savedEndpoint = billingManager.getEntitlementSnapshot().verificationEndpoint
-            if (savedEndpoint.isNotBlank()) {
-                refreshCatalogAndSubscription(silent = true)
+            _deviceId.value = credentialStore.getOrCreateInstallDeviceId()
+        }
+
+        // Track Firebase Auth user transitions cleanly
+        viewModelScope.launch {
+            firebaseRepository.observeAuthState().collect { user ->
+                _authUser.value = user
+                if (user == null) {
+                    _serverSub.value = null
+                    _submittedOrders.value = emptyList()
+                    _redemptionHistory.value = emptyList()
+                    _plansSynced.value = false
+                    _controlRoomState.update {
+                        ControlRoomUiState(
+                            failedAttemptCount = it.failedAttemptCount,
+                            lockedUntilMillis = it.lockedUntilMillis,
+                        )
+                    }
+                } else {
+                    val devId = _deviceId.value.ifBlank {
+                        credentialStore.getOrCreateInstallDeviceId().also { _deviceId.value = it }
+                    }
+                    firebaseRepository.syncCurrentUserProfile(devId)
+                    firebaseRepository.fetchAppPaymentConfig().onSuccess { cfg ->
+                        _paymentConfig.value = cfg
+                    }
+                }
+            }
+        }
+
+        // Auth-gated real-time subscription listener (auto-syncs to local Room cache for offline display)
+        viewModelScope.launch {
+            _authUser.flatMapLatest { user ->
+                if (user == null) flowOf(null) else firebaseRepository.observeUserSubscription(user.uid)
+            }.collect { streamResult ->
+                when (streamResult) {
+                    is FirestoreStreamResult.Success -> {
+                        val sub = streamResult.data
+                        _serverSub.value = sub
+                        billingManager.applyServerSubscription(sub, "firebase")
+                    }
+                    is FirestoreStreamResult.Error -> {
+                        // Offline or transient failure: preserve last cached entitlement cleanly
+                        _errorBanner.value = streamResult.message
+                    }
+                    null -> Unit
+                }
+            }
+        }
+
+        // Auth-gated live BDT pricing plans stream
+        viewModelScope.launch {
+            _authUser.flatMapLatest { user ->
+                if (user == null) flowOf(null) else firebaseRepository.observePremiumPlans()
+            }.collect { streamResult ->
+                if (streamResult is FirestoreStreamResult.Success && streamResult.data.isNotEmpty()) {
+                    _plans.value = streamResult.data
+                    _plansSynced.value = true
+                }
+            }
+        }
+
+        // Auth-gated user pending bKash orders stream
+        viewModelScope.launch {
+            _authUser.flatMapLatest { user ->
+                if (user == null) flowOf(null) else firebaseRepository.observeUserPaymentOrders(user.uid)
+            }.collect { streamResult ->
+                if (streamResult is FirestoreStreamResult.Success) {
+                    _submittedOrders.value = streamResult.data
+                }
+            }
+        }
+
+        // Auth-gated user redemption history stream
+        viewModelScope.launch {
+            _authUser.flatMapLatest { user ->
+                if (user == null) flowOf(null) else firebaseRepository.observeUserRedemptionHistory(user.uid)
+            }.collect { streamResult ->
+                if (streamResult is FirestoreStreamResult.Success) {
+                    _redemptionHistory.value = streamResult.data
+                }
             }
         }
     }
 
-    fun saveBackendBaseUrl(url: String) {
+    // =========================================================================
+    // Authentication (Google Sign-In via Jetpack Credential Manager)
+    // =========================================================================
+
+    fun trySilentSignIn(activityContext: Context) {
         viewModelScope.launch {
-            val cleaned = url.trim().trimEnd('/')
-            val (valid, err) = apiClient.validateBaseUrl(cleaned)
-            if (cleaned.isNotEmpty() && valid == null) {
-                _errorBanner.value = err
-                _messages.emit(err ?: "Invalid backend URL.")
+            val auth = firebaseRepository.getAuthOrNull() ?: return@launch
+            if (auth.currentUser != null) return@launch
+            FirebaseAuthHelper.trySilentGoogleSignIn(activityContext, auth)
+        }
+    }
+
+    fun signInWithGoogle(activityContext: Context, onSignedIn: (FirebaseUser) -> Unit = {}) {
+        viewModelScope.launch {
+            val auth = firebaseRepository.getAuthOrNull()
+            if (auth == null) {
+                val msg = "Firebase Authentication is unavailable on this build."
+                _errorBanner.value = msg
+                _controlRoomState.update { it.copy(authError = msg) }
+                _messages.emit(msg)
                 return@launch
             }
-            billingManager.updateVerificationEndpoint(cleaned, DistributionChannel.DIRECT_LICENSE_SERVER)
+            _isSigningIn.value = true
             _errorBanner.value = null
-            if (cleaned.isNotEmpty()) {
-                _messages.emit("Backend URL saved. Syncing plans and subscription status...")
-                refreshCatalogAndSubscription(silent = false)
-            } else {
-                _plansSyncedFromServer.value = false
-                _messages.emit("Backend URL cleared.")
+            _controlRoomState.update { it.copy(isCheckingAuth = true, authError = null) }
+
+            val result = FirebaseAuthHelper.signInWithGoogle(activityContext, auth)
+            _isSigningIn.value = false
+            _controlRoomState.update { it.copy(isCheckingAuth = false) }
+
+            result.onSuccess { user ->
+                _authUser.value = user
+                _statusBanner.value = "Signed in as ${user.email ?: user.displayName ?: "Google User"}."
+                _messages.emit("Signed in with Google.")
+                onSignedIn(user)
+            }.onFailure { err ->
+                val msg = err.localizedMessage ?: "Google Sign-In failed."
+                _errorBanner.value = msg
+                _controlRoomState.update { it.copy(authError = msg) }
+                _messages.emit(msg)
             }
         }
     }
 
-    fun refreshCatalogAndSubscription(silent: Boolean = false) {
+    fun signOut(context: Context) {
         viewModelScope.launch {
-            val baseUrl = billingManager.getEntitlementSnapshot().verificationEndpoint
-            if (baseUrl.isBlank()) {
+            val auth = firebaseRepository.getAuthOrNull() ?: return@launch
+            FirebaseAuthHelper.signOut(
+                context = context,
+                auth = auth,
+                onBeforeSignOut = {
+                    _controlRoomState.value = ControlRoomUiState()
+                    _authUser.value = null
+                },
+            )
+            _statusBanner.value = "Signed out."
+            _messages.emit("Signed out of Firebase account.")
+        }
+    }
+
+    // =========================================================================
+    // Ordinary Customer Premium Operations
+    // =========================================================================
+
+    fun syncSubscriptionStatus(silent: Boolean = false) {
+        viewModelScope.launch {
+            if (_authUser.value == null) {
                 if (!silent) {
-                    _errorBanner.value = "Set your HTTPS Subscription Backend URL first to sync live plans and subscription status."
+                    _errorBanner.value = "Sign in with Google to sync your Premium subscription."
                 }
                 return@launch
             }
             _isLoading.value = true
             _errorBanner.value = null
-            val devId = _deviceId.value.ifBlank { credentialStore.getOrCreateInstallDeviceId().also { _deviceId.value = it } }
-
-            when (val planRes = apiClient.fetchPlans(baseUrl)) {
-                is SubscriptionApiResult.Success -> {
-                    if (planRes.data.plans.isNotEmpty()) {
-                        _plans.value = planRes.data.plans
-                    }
-                    _paymentConfig.value = planRes.data.paymentConfig
-                    _plansSyncedFromServer.value = true
-                }
-                is SubscriptionApiResult.BackendNotConfigured -> {
-                    if (!silent) _errorBanner.value = planRes.message
-                }
-                is SubscriptionApiResult.Error -> {
-                    if (!silent) _errorBanner.value = planRes.message
-                }
-            }
-
-            when (val statusRes = apiClient.fetchSubscriptionStatus(baseUrl, devId)) {
-                is SubscriptionApiResult.Success -> {
-                    _serverSub.value = statusRes.data.subscription
-                    billingManager.applyServerSubscription(statusRes.data.subscription, baseUrl)
+            firebaseRepository.fetchAppPaymentConfig().onSuccess { _paymentConfig.value = it }
+            firebaseRepository.fetchCurrentSubscriptionOnce()
+                .onSuccess { sub ->
+                    _serverSub.value = sub
+                    billingManager.applyServerSubscription(sub, "firebase")
                     if (!silent) {
-                        val msg = if (statusRes.data.active) {
-                            "Active subscription verified: ${statusRes.data.subscription?.planName ?: "Premium"}."
+                        val active = sub?.effectiveStatus.equals("ACTIVE", ignoreCase = true)
+                        _statusBanner.value = if (active) {
+                            "Premium Verified: ${sub?.planName ?: "Premium"} is active."
                         } else {
-                            "Subscription status synced with server (Free Edition)."
+                            "Synced with Firebase (Free Edition)."
                         }
-                        _statusBanner.value = msg
                     }
                 }
-                is SubscriptionApiResult.BackendNotConfigured -> {
-                    if (!silent) _errorBanner.value = statusRes.message
+                .onFailure { err ->
+                    if (!silent) {
+                        _errorBanner.value = FirestoreErrorHandler.userFriendlyMessage(err)
+                    }
                 }
-                is SubscriptionApiResult.Error -> {
-                    if (!silent) _errorBanner.value = statusRes.message
-                }
-            }
+            _isLoading.value = false
+        }
+    }
 
-            // Refresh any locally tracked pending orders against the server
-            val currentOrders = _submittedOrders.value
-            if (currentOrders.isNotEmpty()) {
-                val refreshed = currentOrders.map { order ->
-                    when (val res = apiClient.checkOrderStatus(baseUrl, order.orderId)) {
-                        is SubscriptionApiResult.Success -> order.copy(
-                            status = res.data.status,
-                            updatedAtMillis = res.data.updatedAtMillis,
-                            adminNote = res.data.adminNote,
-                        )
-                        else -> order
-                    }
+    fun redeemActivationCode(
+        rawCode: String,
+        customerName: String,
+        customerPhone: String,
+        onSuccess: () -> Unit = {},
+    ) {
+        viewModelScope.launch {
+            if (_authUser.value == null) {
+                val msg = "Please sign in with Google first so your Premium subscription is linked to your account."
+                _errorBanner.value = msg
+                _messages.emit(msg)
+                return@launch
+            }
+            val devId = _deviceId.value.ifBlank {
+                credentialStore.getOrCreateInstallDeviceId().also { _deviceId.value = it }
+            }
+            _isLoading.value = true
+            _errorBanner.value = null
+            _statusBanner.value = null
+
+            firebaseRepository.redeemActivationCode(
+                rawCode = rawCode,
+                deviceId = devId,
+                customerName = customerName,
+                customerPhone = customerPhone,
+            ).onSuccess { sub ->
+                _serverSub.value = sub
+                billingManager.applyServerSubscription(sub, "firebase")
+                billingManager.recordActivationHistory(
+                    orderId = sub.orderId.ifBlank { "FB-${System.currentTimeMillis()}" },
+                    planName = sub.planName,
+                    expiresAtMillis = sub.expiresAtMillis,
+                    detail = "Activated via Firebase one-time code ${sub.activationCodeMasked.orEmpty()}",
+                )
+                val msg = "${sub.planName} activated successfully!"
+                _statusBanner.value = msg
+                _messages.emit(msg)
+                onSuccess()
+            }.onFailure { err ->
+                val msg = when (err) {
+                    is IllegalArgumentException, is IllegalStateException -> err.message ?: "Activation failed."
+                    else -> FirestoreErrorHandler.userFriendlyMessage(err)
                 }
-                _submittedOrders.value = refreshed
+                _errorBanner.value = msg
+                _messages.emit(msg)
             }
 
             _isLoading.value = false
         }
     }
 
-    /**
-     * Submits a manual bKash payment request to the backend.
-     * STRICT RULE: Always stays PENDING until verified by the Admin. NEVER activates Premium directly.
-     */
     fun submitBkashPaymentRequest(
         orderId: String,
         plan: SubscriptionPlanDto,
@@ -238,395 +405,284 @@ class SubscriptionViewModel(
         onSubmitted: (PaymentOrderDto) -> Unit = {},
     ) {
         viewModelScope.launch {
-            val baseUrl = billingManager.getEntitlementSnapshot().verificationEndpoint
-            val devId = _deviceId.value.ifBlank { credentialStore.getOrCreateInstallDeviceId().also { _deviceId.value = it } }
+            if (_authUser.value == null) {
+                val msg = "Please sign in with Google before submitting a bKash verification request."
+                _errorBanner.value = msg
+                _messages.emit(msg)
+                return@launch
+            }
+            val devId = _deviceId.value.ifBlank {
+                credentialStore.getOrCreateInstallDeviceId().also { _deviceId.value = it }
+            }
             _isLoading.value = true
             _errorBanner.value = null
             _statusBanner.value = null
 
-            when (
-                val res = apiClient.submitBkashOrder(
-                    baseUrl = baseUrl,
-                    orderId = orderId,
-                    planId = plan.id,
-                    bkashTrxId = bkashTrxId,
-                    senderBkashNumber = senderBkashNumber,
-                    customerName = customerName,
-                    customerPhone = customerPhone,
-                    deviceId = devId,
-                )
-            ) {
-                is SubscriptionApiResult.Success -> {
-                    val order = res.data
-                    _submittedOrders.update { list -> listOf(order) + list.filterNot { it.orderId == order.orderId } }
-                    billingManager.recordPendingBkashOrder(order)
-                    _statusBanner.value = "Order ${order.orderId} submitted as PENDING. Send proof on WhatsApp and wait for your one-time Activation Code."
-                    _messages.emit("Payment request ${order.orderId} submitted (Pending admin verification).")
-                    onSubmitted(order)
-                }
-                is SubscriptionApiResult.BackendNotConfigured -> {
-                    _errorBanner.value = res.message
-                    _messages.emit(res.message)
-                }
-                is SubscriptionApiResult.Error -> {
-                    _errorBanner.value = res.message
-                    _messages.emit(res.message)
-                }
+            firebaseRepository.submitPendingBkashOrder(
+                orderId = orderId,
+                plan = plan,
+                bkashTrxId = bkashTrxId,
+                senderBkashNumber = senderBkashNumber,
+                customerName = customerName,
+                customerPhone = customerPhone,
+                deviceId = devId,
+            ).onSuccess { order ->
+                billingManager.recordPendingBkashOrder(order)
+                _statusBanner.value = "Order ${order.orderId} submitted as PENDING. Send proof on WhatsApp and enter your Activation Code once issued."
+                _messages.emit("Payment request ${order.orderId} submitted (Pending admin verification).")
+                onSubmitted(order)
+            }.onFailure { err ->
+                val msg = FirestoreErrorHandler.userFriendlyMessage(err)
+                _errorBanner.value = msg
+                _messages.emit(msg)
             }
             _isLoading.value = false
         }
     }
 
-    /**
-     * Redeems a one-time server-generated Activation Code via POST /api/v1/activations/redeem.
-     * Premium unlocks ONLY when the server atomically validates and marks the code USED.
-     */
-    fun redeemActivationCode(
-        rawCode: String,
-        customerName: String,
-        customerPhone: String,
-        onSuccess: () -> Unit = {},
+    // =========================================================================
+    // Hidden Administrator Control Room Operations (Server-Verified)
+    // =========================================================================
+
+    fun verifyControlRoomAdmin() {
+        viewModelScope.launch {
+            val now = System.currentTimeMillis()
+            val cur = _controlRoomState.value
+            if (cur.lockedUntilMillis > now) {
+                val remainSec = ((cur.lockedUntilMillis - now) / 1000L).coerceAtLeast(1L)
+                _controlRoomState.update {
+                    it.copy(authError = "Too many unauthorized attempts. Try again in ${remainSec}s.")
+                }
+                return@launch
+            }
+
+            val user = firebaseRepository.currentUser()
+            if (user == null) {
+                _controlRoomState.update {
+                    it.copy(
+                        isAdminVerified = false,
+                        isCheckingAuth = false,
+                        authError = null,
+                    )
+                }
+                return@launch
+            }
+
+            _controlRoomState.update { it.copy(isCheckingAuth = true, authError = null) }
+
+            firebaseRepository.verifyAdminAccessAndBootstrap()
+                .onSuccess { adminDoc ->
+                    _controlRoomState.update {
+                        it.copy(
+                            isAdminVerified = true,
+                            adminEmail = adminDoc.email.ifBlank { user.email.orEmpty() },
+                            adminRole = adminDoc.role,
+                            isCheckingAuth = false,
+                            authError = null,
+                            failedAttemptCount = 0,
+                            lockedUntilMillis = 0L,
+                        )
+                    }
+                    refreshControlRoom()
+                }
+                .onFailure { _ ->
+                    val nextFails = _controlRoomState.value.failedAttemptCount + 1
+                    val lockUntil = if (nextFails >= 5) System.currentTimeMillis() + 60_000L else 0L
+                    _controlRoomState.update {
+                        it.copy(
+                            isAdminVerified = false,
+                            isCheckingAuth = false,
+                            failedAttemptCount = nextFails,
+                            lockedUntilMillis = lockUntil,
+                            authError = if (lockUntil > 0L) {
+                                "Access denied for ${user.email ?: "this account"}. Rate-limited for 60 seconds."
+                            } else {
+                                "Access denied: ${user.email ?: "this account"} is not an authorized Control Room administrator."
+                            },
+                        )
+                    }
+                }
+        }
+    }
+
+    fun refreshControlRoom() {
+        viewModelScope.launch {
+            if (!_controlRoomState.value.isAdminVerified) return@launch
+            _controlRoomState.update { it.copy(isLoading = true) }
+            firebaseRepository.loadAdminControlRoomSnapshot()
+                .onSuccess { snap ->
+                    _controlRoomState.update {
+                        it.copy(
+                            isLoading = false,
+                            metrics = snap.metrics,
+                            plans = snap.plans,
+                            codes = snap.codes,
+                            subscriptions = snap.subscriptions,
+                            users = snap.users,
+                            orders = snap.orders,
+                            redemptions = snap.redemptions,
+                            auditLogs = snap.auditLogs,
+                        )
+                    }
+                    if (snap.plans.isNotEmpty()) {
+                        _plans.value = snap.plans
+                        _plansSynced.value = true
+                    }
+                }
+                .onFailure { err ->
+                    _controlRoomState.update { it.copy(isLoading = false) }
+                    _messages.emit(FirestoreErrorHandler.userFriendlyMessage(err))
+                }
+        }
+    }
+
+    fun adminGenerateCodes(
+        plan: SubscriptionPlanDto,
+        quantity: Int = 1,
+        validityHours: Int = 168,
+        customDurationDays: Int? = null,
+        customLifetime: Boolean? = null,
+        orderId: String = "",
+        customerName: String = "",
+        customerPhone: String = "",
     ) {
         viewModelScope.launch {
-            val trimmedCode = rawCode.trim().uppercase()
-            if (trimmedCode.length < 8) {
-                _errorBanner.value = "Enter a valid activation code (e.g. UNIPHONE-XXXX-XXXX-XXXX)."
-                return@launch
-            }
-            val baseUrl = billingManager.getEntitlementSnapshot().verificationEndpoint
-            val devId = _deviceId.value.ifBlank { credentialStore.getOrCreateInstallDeviceId().also { _deviceId.value = it } }
-            _isLoading.value = true
-            _errorBanner.value = null
-            _statusBanner.value = null
-
-            when (
-                val res = apiClient.redeemActivationCode(
-                    baseUrl = baseUrl,
-                    activationCode = trimmedCode,
-                    deviceId = devId,
-                    customerName = customerName,
-                    customerPhone = customerPhone,
-                )
-            ) {
-                is SubscriptionApiResult.Success -> {
-                    val sub = res.data.subscription
-                    _serverSub.value = sub
-                    billingManager.applyServerSubscription(sub, baseUrl)
-                    billingManager.recordActivationHistory(
-                        orderId = sub.orderId.ifBlank { sub.id },
-                        planName = sub.planName,
-                        expiresAtMillis = sub.expiresAtMillis,
-                        detail = res.data.message,
-                    )
-                    _statusBanner.value = res.data.message
-                    _messages.emit(res.data.message)
-                    onSuccess()
-                }
-                is SubscriptionApiResult.BackendNotConfigured -> {
-                    _errorBanner.value = res.message
-                    _messages.emit(res.message)
-                }
-                is SubscriptionApiResult.Error -> {
-                    _errorBanner.value = res.message
-                    _messages.emit(res.message)
-                }
-            }
-            _isLoading.value = false
-        }
-    }
-
-    // --- PRIVATE ADMIN PANEL OPERATIONS ---
-
-    fun checkAdminBootstrapStatus() {
-        viewModelScope.launch {
-            val baseUrl = billingManager.getEntitlementSnapshot().verificationEndpoint
-            if (baseUrl.isBlank()) {
-                _adminState.update {
+            if (!_controlRoomState.value.isAdminVerified) return@launch
+            _controlRoomState.update { it.copy(isLoading = true) }
+            firebaseRepository.adminGenerateCreditCodes(
+                plan = plan,
+                quantity = quantity,
+                validityHours = validityHours,
+                customDurationDays = customDurationDays,
+                customLifetime = customLifetime,
+                orderId = orderId,
+                customerName = customerName,
+                customerPhone = customerPhone,
+            ).onSuccess { generated ->
+                _controlRoomState.update {
                     it.copy(
-                        bootstrapStatus = null,
-                        authError = "Configure your HTTPS Subscription Backend URL first.",
+                        isLoading = false,
+                        lastGeneratedBatch = generated,
                     )
                 }
-                return@launch
-            }
-            _adminState.update { it.copy(isLoading = true, authError = null) }
-            when (val res = apiClient.adminBootstrapStatus(baseUrl)) {
-                is SubscriptionApiResult.Success -> {
-                    _adminState.update { it.copy(isLoading = false, bootstrapStatus = res.data, authError = null) }
-                }
-                is SubscriptionApiResult.BackendNotConfigured -> {
-                    _adminState.update { it.copy(isLoading = false, authError = res.message) }
-                }
-                is SubscriptionApiResult.Error -> {
-                    _adminState.update { it.copy(isLoading = false, authError = res.message) }
-                }
+                _messages.emit("Generated ${generated.size} activation code(s) for ${plan.name}.")
+                refreshControlRoom()
+            }.onFailure { err ->
+                _controlRoomState.update { it.copy(isLoading = false) }
+                _messages.emit(FirestoreErrorHandler.userFriendlyMessage(err))
             }
         }
     }
 
-    fun adminBootstrapInitialPassword(password: String) {
+    fun adminRevokeCode(codeHash: String) {
         viewModelScope.launch {
-            val baseUrl = billingManager.getEntitlementSnapshot().verificationEndpoint
-            _adminState.update { it.copy(isLoading = true, authError = null) }
-            when (val res = apiClient.adminBootstrap(baseUrl, password)) {
-                is SubscriptionApiResult.Success -> {
-                    _adminState.update {
-                        it.copy(
-                            isLoading = false,
-                            bootstrapStatus = AdminBootstrapStatus(configured = true, envManaged = false),
-                            authError = null,
-                        )
-                    }
-                    _messages.emit("Server admin password initialized. Please sign in.")
+            if (!_controlRoomState.value.isAdminVerified) return@launch
+            firebaseRepository.adminRevokeCreditCode(codeHash)
+                .onSuccess {
+                    _messages.emit("Unused activation code revoked.")
+                    refreshControlRoom()
                 }
-                is SubscriptionApiResult.BackendNotConfigured -> {
-                    _adminState.update { it.copy(isLoading = false, authError = res.message) }
+                .onFailure { err ->
+                    _messages.emit(FirestoreErrorHandler.userFriendlyMessage(err))
                 }
-                is SubscriptionApiResult.Error -> {
-                    _adminState.update { it.copy(isLoading = false, authError = res.message) }
-                }
-            }
-        }
-    }
-
-    fun adminLogin(password: String) {
-        viewModelScope.launch {
-            val baseUrl = billingManager.getEntitlementSnapshot().verificationEndpoint
-            _adminState.update { it.copy(isLoading = true, authError = null) }
-            when (val res = apiClient.adminLogin(baseUrl, password)) {
-                is SubscriptionApiResult.Success -> {
-                    adminSessionToken = res.data.token
-                    _adminState.update {
-                        it.copy(
-                            isAuthenticated = true,
-                            sessionExpiresAtMillis = res.data.expiresAtMillis,
-                            isLoading = false,
-                            authError = null,
-                        )
-                    }
-                    refreshAdminAll()
-                }
-                is SubscriptionApiResult.BackendNotConfigured -> {
-                    _adminState.update { it.copy(isLoading = false, authError = res.message) }
-                }
-                is SubscriptionApiResult.Error -> {
-                    _adminState.update { it.copy(isLoading = false, authError = res.message) }
-                }
-            }
-        }
-    }
-
-    fun adminLogout() {
-        viewModelScope.launch {
-            val token = adminSessionToken
-            val baseUrl = billingManager.getEntitlementSnapshot().verificationEndpoint
-            adminSessionToken = null
-            _adminState.value = AdminPanelUiState()
-            if (!token.isNullOrBlank() && baseUrl.isNotBlank()) {
-                apiClient.adminLogout(baseUrl, token)
-            }
-            _messages.emit("Admin session signed out.")
-        }
-    }
-
-    fun refreshAdminAll() {
-        viewModelScope.launch {
-            val token = adminSessionToken ?: return@launch
-            val baseUrl = billingManager.getEntitlementSnapshot().verificationEndpoint
-            _adminState.update { it.copy(isLoading = true) }
-
-            val dashRes = apiClient.adminDashboard(baseUrl, token)
-            if (handleUnauthorized(dashRes)) return@launch
-            val payRes = apiClient.adminListPayments(baseUrl, token)
-            val codesRes = apiClient.adminListCodes(baseUrl, token)
-            val subsRes = apiClient.adminListSubscriptions(baseUrl, token)
-            val logsRes = apiClient.adminListAuditLogs(baseUrl, token)
-
-            _adminState.update { cur ->
-                cur.copy(
-                    isLoading = false,
-                    dashboard = (dashRes as? SubscriptionApiResult.Success)?.data?.first ?: cur.dashboard,
-                    plans = (dashRes as? SubscriptionApiResult.Success)?.data?.second?.ifEmpty { cur.plans } ?: cur.plans,
-                    payments = (payRes as? SubscriptionApiResult.Success)?.data ?: cur.payments,
-                    codes = (codesRes as? SubscriptionApiResult.Success)?.data ?: cur.codes,
-                    subscriptions = (subsRes as? SubscriptionApiResult.Success)?.data ?: cur.subscriptions,
-                    auditLogs = (logsRes as? SubscriptionApiResult.Success)?.data ?: cur.auditLogs,
-                )
-            }
-            (dashRes as? SubscriptionApiResult.Success)?.data?.second?.takeIf { it.isNotEmpty() }?.let {
-                _plans.value = it
-                _plansSyncedFromServer.value = true
-            }
         }
     }
 
     fun adminSavePlans(updatedPlans: List<SubscriptionPlanDto>) {
         viewModelScope.launch {
-            val token = adminSessionToken ?: return@launch
-            val baseUrl = billingManager.getEntitlementSnapshot().verificationEndpoint
-            _adminState.update { it.copy(isLoading = true) }
-            when (val res = apiClient.adminUpdatePlans(baseUrl, token, updatedPlans)) {
-                is SubscriptionApiResult.Success -> {
-                    _plans.value = res.data
-                    _adminState.update { it.copy(isLoading = false, plans = res.data) }
-                    _messages.emit("Subscription pricing updated on server.")
-                    refreshAdminAll()
+            if (!_controlRoomState.value.isAdminVerified) return@launch
+            _controlRoomState.update { it.copy(isLoading = true) }
+            firebaseRepository.adminSavePremiumPlans(updatedPlans)
+                .onSuccess { saved ->
+                    _plans.value = saved
+                    _plansSynced.value = true
+                    _controlRoomState.update { it.copy(isLoading = false, plans = saved) }
+                    _messages.emit("Premium pricing updated in Firebase.")
+                    refreshControlRoom()
                 }
-                is SubscriptionApiResult.BackendNotConfigured -> {
-                    _adminState.update { it.copy(isLoading = false) }
-                    _messages.emit(res.message)
+                .onFailure { err ->
+                    _controlRoomState.update { it.copy(isLoading = false) }
+                    _messages.emit(FirestoreErrorHandler.userFriendlyMessage(err))
                 }
-                is SubscriptionApiResult.Error -> {
-                    if (!handleUnauthorized(res)) {
-                        _adminState.update { it.copy(isLoading = false) }
-                        _messages.emit(res.message)
-                    }
-                }
+        }
+    }
+
+    fun adminApproveOrder(orderId: String) {
+        viewModelScope.launch {
+            if (!_controlRoomState.value.isAdminVerified) return@launch
+            firebaseRepository.adminUpdatePaymentOrderStatus(
+                orderId = orderId,
+                newStatus = "APPROVED",
+                adminNote = "Approved after bKash verification",
+            ).onSuccess {
+                _messages.emit("Order $orderId approved.")
+                refreshControlRoom()
+            }.onFailure { err ->
+                _messages.emit(FirestoreErrorHandler.userFriendlyMessage(err))
             }
         }
     }
 
-    fun adminApprovePayment(orderId: String, note: String = "Approved after bKash verification") {
+    fun adminRejectOrder(orderId: String, reason: String = "bKash transaction could not be verified") {
         viewModelScope.launch {
-            val token = adminSessionToken ?: return@launch
-            val baseUrl = billingManager.getEntitlementSnapshot().verificationEndpoint
-            when (val res = apiClient.adminApprovePayment(baseUrl, token, orderId, note)) {
-                is SubscriptionApiResult.Success -> {
-                    _messages.emit("Order $orderId approved. You can now generate its one-time Activation Code.")
-                    refreshAdminAll()
-                }
-                is SubscriptionApiResult.BackendNotConfigured -> _messages.emit(res.message)
-                is SubscriptionApiResult.Error -> if (!handleUnauthorized(res)) _messages.emit(res.message)
+            if (!_controlRoomState.value.isAdminVerified) return@launch
+            firebaseRepository.adminUpdatePaymentOrderStatus(
+                orderId = orderId,
+                newStatus = "REJECTED",
+                adminNote = reason,
+            ).onSuccess {
+                _messages.emit("Order $orderId marked as REJECTED.")
+                refreshControlRoom()
+            }.onFailure { err ->
+                _messages.emit(FirestoreErrorHandler.userFriendlyMessage(err))
             }
         }
     }
 
-    fun adminRejectPayment(orderId: String, reason: String) {
+    fun adminExtendSubscription(targetUid: String, extraDays: Int, makeLifetime: Boolean) {
         viewModelScope.launch {
-            val token = adminSessionToken ?: return@launch
-            val baseUrl = billingManager.getEntitlementSnapshot().verificationEndpoint
-            when (val res = apiClient.adminRejectPayment(baseUrl, token, orderId, reason)) {
-                is SubscriptionApiResult.Success -> {
-                    _messages.emit("Order $orderId marked as REJECTED.")
-                    refreshAdminAll()
-                }
-                is SubscriptionApiResult.BackendNotConfigured -> _messages.emit(res.message)
-                is SubscriptionApiResult.Error -> if (!handleUnauthorized(res)) _messages.emit(res.message)
-            }
-        }
-    }
-
-    fun adminGenerateActivationCode(
-        planId: String,
-        orderId: String = "",
-        validityHours: Int = 168,
-        durationDaysOverride: Int? = null,
-        isLifetimeOverride: Boolean? = null,
-        customerName: String = "",
-        customerPhone: String = "",
-    ) {
-        viewModelScope.launch {
-            val token = adminSessionToken ?: return@launch
-            val baseUrl = billingManager.getEntitlementSnapshot().verificationEndpoint
-            when (
-                val res = apiClient.adminGenerateCode(
-                    baseUrl = baseUrl,
-                    token = token,
-                    planId = planId,
-                    orderId = orderId,
-                    validityHours = validityHours,
-                    durationDaysOverride = durationDaysOverride,
-                    isLifetimeOverride = isLifetimeOverride,
-                    customerName = customerName,
-                    customerPhone = customerPhone,
-                )
-            ) {
-                is SubscriptionApiResult.Success -> {
-                    _adminState.update { it.copy(lastGeneratedCode = res.data) }
-                    _messages.emit("Generated activation code: ${res.data.code}")
-                    refreshAdminAll()
-                }
-                is SubscriptionApiResult.BackendNotConfigured -> _messages.emit(res.message)
-                is SubscriptionApiResult.Error -> if (!handleUnauthorized(res)) _messages.emit(res.message)
-            }
-        }
-    }
-
-    fun adminRevokeActivationCode(code: String) {
-        viewModelScope.launch {
-            val token = adminSessionToken ?: return@launch
-            val baseUrl = billingManager.getEntitlementSnapshot().verificationEndpoint
-            when (val res = apiClient.adminRevokeCode(baseUrl, token, code)) {
-                is SubscriptionApiResult.Success -> {
-                    _messages.emit("Activation code revoked.")
-                    refreshAdminAll()
-                }
-                is SubscriptionApiResult.BackendNotConfigured -> _messages.emit(res.message)
-                is SubscriptionApiResult.Error -> if (!handleUnauthorized(res)) _messages.emit(res.message)
-            }
-        }
-    }
-
-    fun adminExtendSubscription(subscriptionId: String, extraDays: Int, makeLifetime: Boolean) {
-        viewModelScope.launch {
-            val token = adminSessionToken ?: return@launch
-            val baseUrl = billingManager.getEntitlementSnapshot().verificationEndpoint
-            when (val res = apiClient.adminExtendSubscription(baseUrl, token, subscriptionId, extraDays, makeLifetime)) {
-                is SubscriptionApiResult.Success -> {
+            if (!_controlRoomState.value.isAdminVerified) return@launch
+            firebaseRepository.adminExtendOrUpgradeSubscription(targetUid, extraDays, makeLifetime)
+                .onSuccess {
                     _messages.emit(
-                        if (makeLifetime) "Upgraded $subscriptionId to Lifetime Premium."
-                        else "Extended $subscriptionId by $extraDays days."
+                        if (makeLifetime) "Upgraded user to Lifetime Premium."
+                        else "Extended subscription by $extraDays days."
                     )
-                    refreshAdminAll()
+                    refreshControlRoom()
                 }
-                is SubscriptionApiResult.BackendNotConfigured -> _messages.emit(res.message)
-                is SubscriptionApiResult.Error -> if (!handleUnauthorized(res)) _messages.emit(res.message)
-            }
+                .onFailure { err ->
+                    _messages.emit(FirestoreErrorHandler.userFriendlyMessage(err))
+                }
         }
     }
 
-    fun adminRevokeSubscription(subscriptionId: String, reason: String = "Revoked by administrator") {
+    fun adminRevokeSubscription(targetUid: String, reason: String = "Revoked by administrator") {
         viewModelScope.launch {
-            val token = adminSessionToken ?: return@launch
-            val baseUrl = billingManager.getEntitlementSnapshot().verificationEndpoint
-            when (val res = apiClient.adminRevokeSubscription(baseUrl, token, subscriptionId, reason)) {
-                is SubscriptionApiResult.Success -> {
-                    _messages.emit("Revoked subscription $subscriptionId.")
-                    refreshAdminAll()
+            if (!_controlRoomState.value.isAdminVerified) return@launch
+            firebaseRepository.adminRevokeSubscription(targetUid, reason)
+                .onSuccess {
+                    _messages.emit("Premium subscription revoked.")
+                    refreshControlRoom()
                 }
-                is SubscriptionApiResult.BackendNotConfigured -> _messages.emit(res.message)
-                is SubscriptionApiResult.Error -> if (!handleUnauthorized(res)) _messages.emit(res.message)
-            }
+                .onFailure { err ->
+                    _messages.emit(FirestoreErrorHandler.userFriendlyMessage(err))
+                }
         }
     }
 
-    private fun handleUnauthorized(result: SubscriptionApiResult<*>): Boolean {
-        if (result is SubscriptionApiResult.Error && result.httpCode == 401) {
-            adminSessionToken = null
-            _adminState.update {
-                it.copy(
-                    isAuthenticated = false,
-                    isLoading = false,
-                    authError = result.message,
-                )
-            }
-            return true
-        }
-        return false
-    }
-
-    private data class CatalogSlice(
+    private data class AuthCatalogSlice(
+        val user: FirebaseUser?,
         val deviceId: String,
         val plans: List<SubscriptionPlanDto>,
-        val plansSyncedFromServer: Boolean,
+        val plansSynced: Boolean,
         val paymentConfig: BkashPaymentConfig,
-        val serverSub: ServerSubscriptionDto?,
     )
 
-    private data class OpsSlice(
+    private data class DataOpsSlice(
+        val serverSub: ServerSubscriptionDto?,
         val orders: List<PaymentOrderDto>,
+        val redemptions: List<FirebaseRedemptionHistoryDoc>,
         val isLoading: Boolean,
-        val statusBanner: String?,
-        val errorBanner: String?,
+        val isSigningIn: Boolean,
     )
 }

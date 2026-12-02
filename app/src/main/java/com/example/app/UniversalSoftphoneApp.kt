@@ -2,6 +2,7 @@ package com.example.app
 
 import android.app.Application
 import com.example.billing.BillingManager
+import com.example.firebase.FirebasePremiumRepository
 import com.example.core.data.CallQualityRecordEntity
 import com.example.core.data.CallRecordEntity
 import com.example.core.data.SoftphoneDatabase
@@ -46,6 +47,7 @@ class AppContainer(application: Application) {
         commercialDao = database.commercialAccountDao(),
         purchaseHistoryDao = database.purchaseHistoryDao(),
     )
+    val firebasePremiumRepository: FirebasePremiumRepository = FirebasePremiumRepository(application)
 
     val simDiscoveryManager: SimDiscoveryManager = SimDiscoveryManager(application)
     val cellularCallManager: CellularCallManager = CellularCallManager(application)

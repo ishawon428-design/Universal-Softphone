@@ -29,6 +29,7 @@ import com.example.core.security.SecureCredentialStore
 import com.example.telephony.SimDiscoveryManager
 import com.example.telephony.SimDiscoveryState
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -406,5 +407,164 @@ class ExampleRobolectricTest {
         assertTrue(logged.contains("[REDACTED]"))
         guard.clearLogs()
         assertTrue(guard.entries.value.isEmpty())
+    }
+
+    @Test
+    fun `billing manager never unlocks premium on pending bkash order and syncs active or revoked server state`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, SoftphoneDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val billing = BillingManager(db.commercialAccountDao(), db.purchaseHistoryDao())
+
+            // Submitting a manual bKash order MUST remain pending and NEVER unlock Premium
+            billing.recordPendingBkashOrder(
+                com.example.billing.PaymentOrderDto(
+                    orderId = "UP-261201-XYZ789",
+                    planId = "yearly",
+                    planName = "Yearly Premium",
+                    amountBdt = 699,
+                    bkashTrxId = "BK12345678",
+                    senderBkashNumber = "01711223344",
+                    customerName = "Test User",
+                    customerPhone = "01711223344",
+                    deviceId = "UPDEV-TEST1",
+                    status = "PENDING",
+                    createdAtMillis = System.currentTimeMillis(),
+                    updatedAtMillis = System.currentTimeMillis(),
+                )
+            )
+            val afterPending = billing.getEntitlementSnapshot()
+            assertFalse(afterPending.isPremiumActive())
+            assertTrue(afterPending.hasFeatureAccess(com.example.billing.PremiumFeature.ESSENTIAL_CALLING))
+            assertEquals(1, billing.purchaseHistoryFlow.first().size)
+
+            // Applying server-verified ACTIVE subscription unlocks Premium
+            val now = System.currentTimeMillis()
+            val activeSub = com.example.billing.ServerSubscriptionDto(
+                id = "SUB-1",
+                deviceId = "UPDEV-TEST1",
+                customerName = "Test User",
+                customerPhone = "01711223344",
+                planId = "lifetime",
+                planName = "Lifetime Premium",
+                isLifetime = true,
+                status = "ACTIVE",
+                effectiveStatus = "ACTIVE",
+                activatedAtMillis = now,
+                expiresAtMillis = null,
+                activationCodeMasked = "UNIPHONE-••••-••••-ABCD",
+                orderId = "UP-261201-XYZ789",
+                updatedAtMillis = now,
+            )
+            billing.applyServerSubscription(activeSub, "https://api.example.com")
+            val afterActive = billing.getEntitlementSnapshot()
+            assertTrue(afterActive.isPremiumActive())
+            assertEquals(com.example.billing.PlanType.ONE_TIME_LICENSE, afterActive.planType)
+
+            // Admin revoking subscription reverts Premium cleanly while keeping Essential Calling free
+            billing.applyServerSubscription(
+                activeSub.copy(status = "REVOKED", effectiveStatus = "REVOKED"),
+                "https://api.example.com",
+            )
+            val afterRevoked = billing.getEntitlementSnapshot()
+            assertFalse(afterRevoked.isPremiumActive())
+            assertTrue(afterRevoked.hasFeatureAccess(com.example.billing.PremiumFeature.ESSENTIAL_CALLING))
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `dialer view model handles contacts multi-number prompt, empty contact error, and recents callback`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, SoftphoneDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val viewModelStore = androidx.lifecycle.ViewModelStore()
+        val audioController = com.example.telephony.AudioRouteController(context)
+        val rtpEngine = com.example.sip.RtpAudioEngine(context)
+        val sipEngine = com.example.sip.NativeSipEngine(context, audioController, rtpEngine)
+        try {
+            val credStore = SecureCredentialStore(context)
+            val prefsStore = SettingsPreferencesStore(context)
+            val repo = SoftphoneRepository(db, credStore, prefsStore)
+            val simManager = SimDiscoveryManager(context)
+            val cellularManager = com.example.telephony.CellularCallManager(context)
+            val factory = object : androidx.lifecycle.ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : androidx.lifecycle.ViewModel> create(modelClass: Class<T>): T =
+                    com.example.dialer.DialerViewModel(
+                        repository = repo,
+                        preferencesStore = prefsStore,
+                        simDiscoveryManager = simManager,
+                        cellularCallManager = cellularManager,
+                        sipEngine = sipEngine,
+                        smartCallRouter = com.example.routing.SmartCallRouter(),
+                    ) as T
+            }
+            val vm = androidx.lifecycle.ViewModelProvider(viewModelStore, factory)[com.example.dialer.DialerViewModel::class.java]
+
+            val receivedEvents = java.util.concurrent.CopyOnWriteArrayList<com.example.dialer.DialerEvent>()
+            val collectorScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Default)
+            val eventJob = collectorScope.launch {
+                vm.events.collect { receivedEvents.add(it) }
+            }
+            val stateJob = collectorScope.launch {
+                vm.uiState.collect { }
+            }
+
+            try {
+                // 1. Contact with no phone/SIP emits a clear error message instead of doing nothing
+                vm.initiateCallForContact(ContactEntity(id = 10, name = "No Number Contact"))
+                val deadline1 = System.currentTimeMillis() + 5_000L
+                while (receivedEvents.none { it is com.example.dialer.DialerEvent.ShowMessage } && System.currentTimeMillis() < deadline1) {
+                    org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+                    Thread.sleep(25)
+                }
+                assertTrue(
+                    receivedEvents.any { it is com.example.dialer.DialerEvent.ShowMessage && it.message.contains("No phone number") }
+                )
+
+                // 2. Contact with multiple numbers opens number selection prompt
+                val multiContact = ContactEntity(
+                    id = 11,
+                    name = "Multi Number Contact",
+                    phoneNumber = "+8801711000001",
+                    additionalPhoneNumbers = "+8801811000002",
+                )
+                vm.initiateCallForContact(multiContact)
+                val deadline2 = System.currentTimeMillis() + 5_000L
+                while (vm.uiState.value.numberSelectionPrompt == null && System.currentTimeMillis() < deadline2) {
+                    org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+                    Thread.sleep(25)
+                }
+                val prompt = vm.uiState.value.numberSelectionPrompt
+                assertNotNull(prompt)
+                assertEquals(2, prompt!!.endpoints.size)
+
+                // 3. Recents record with blank number emits a clear error message
+                receivedEvents.clear()
+                vm.initiateCallbackForRecord(
+                    com.example.core.data.CallRecordEntity(number = "   ", displayName = "Unknown")
+                )
+                val deadline3 = System.currentTimeMillis() + 5_000L
+                while (receivedEvents.none { it is com.example.dialer.DialerEvent.ShowMessage } && System.currentTimeMillis() < deadline3) {
+                    org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+                    Thread.sleep(25)
+                }
+                assertTrue(
+                    receivedEvents.any { it is com.example.dialer.DialerEvent.ShowMessage && it.message.contains("unavailable") }
+                )
+            } finally {
+                eventJob.cancel()
+                stateJob.cancel()
+            }
+        } finally {
+            viewModelStore.clear()
+            sipEngine.release()
+            db.close()
+        }
     }
 }

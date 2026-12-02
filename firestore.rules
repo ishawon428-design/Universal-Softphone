@@ -1,0 +1,449 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // =========================================================================
+    // Helper Functions — Zero-Trust Auth, Role Verification & Schema Validators
+    // =========================================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return isAuthenticated() && request.auth.uid == uid;
+    }
+
+    // Zero-DB-read admin check for list queries and verified owner bootstrap
+    function isOwnerOrClaimAdmin() {
+      return isAuthenticated() && (
+        (request.auth.token.get('email', '') == 'ishawon428@gmail.com' &&
+          request.auth.token.get('email_verified', false) == true) ||
+        request.auth.token.get('admin', false) == true
+      );
+    }
+
+    // Full admin check for single-document reads and privileged writes
+    function isAdmin() {
+      return isOwnerOrClaimAdmin() || (
+        isAuthenticated() &&
+        exists(/databases/$(database)/documents/administrators/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/administrators/$(request.auth.uid)).data.active == true
+      );
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && !id.matches('.*(/|\\.\\.).*');
+    }
+
+    function isValidSha256Hex(value) {
+      return value is string && value.size() == 64 && value.matches('^[a-f0-9]{64}$');
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidOptionalString(val, maxLen) {
+      return val is string && val.size() <= maxLen;
+    }
+
+    function isValidServerTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    // =========================================================================
+    // Entity Validators
+    // =========================================================================
+
+    function isValidUserProfile(data, uid) {
+      return data.keys().hasOnly(['uid', 'email', 'displayName', 'phone', 'deviceId', 'createdAt', 'updatedAt'])
+        && data.keys().hasAll(['uid', 'email', 'createdAt', 'updatedAt'])
+        && data.uid == uid
+        && isValidString(data.email, 3, 254)
+        && (!('displayName' in data) || isValidOptionalString(data.displayName, 120))
+        && (!('phone' in data) || isValidOptionalString(data.phone, 40))
+        && (!('deviceId' in data) || isValidOptionalString(data.deviceId, 128))
+        && isValidServerTimestamp(data.createdAt)
+        && isValidServerTimestamp(data.updatedAt);
+    }
+
+    function isValidAdministrator(data, uid) {
+      return data.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'active', 'createdAt', 'updatedAt'])
+        && data.keys().hasAll(['uid', 'email', 'role', 'active', 'createdAt', 'updatedAt'])
+        && data.uid == uid
+        && isValidString(data.email, 3, 254)
+        && (!('displayName' in data) || isValidOptionalString(data.displayName, 120))
+        && data.role in ['OWNER', 'ADMIN']
+        && data.active is bool
+        && isValidServerTimestamp(data.createdAt)
+        && isValidServerTimestamp(data.updatedAt);
+    }
+
+    function isValidPremiumPlan(data) {
+      return data.keys().hasOnly(['name', 'priceBdt', 'durationLabel', 'durationDays', 'lifetime', 'badge', 'active', 'sortOrder', 'updatedAt'])
+        && data.keys().hasAll(['name', 'priceBdt', 'durationLabel', 'durationDays', 'lifetime', 'active', 'sortOrder', 'updatedAt'])
+        && isValidString(data.name, 2, 80)
+        && data.priceBdt is int && data.priceBdt >= 0 && data.priceBdt <= 1000000
+        && isValidString(data.durationLabel, 1, 40)
+        && data.durationDays is int && data.durationDays >= 0 && data.durationDays <= 36500
+        && data.lifetime is bool
+        && (!('badge' in data) || isValidOptionalString(data.badge, 40))
+        && data.active is bool
+        && data.sortOrder is int && data.sortOrder >= 0 && data.sortOrder <= 100
+        && isValidServerTimestamp(data.updatedAt);
+    }
+
+    function isValidAppConfiguration(data) {
+      return data.keys().hasOnly(['bkashNumber', 'bkashPaymentType', 'whatsappIntlNumber', 'supportEmail', 'premiumEnabled', 'updatedAt'])
+        && data.keys().hasAll(['bkashNumber', 'bkashPaymentType', 'whatsappIntlNumber', 'premiumEnabled', 'updatedAt'])
+        && isValidString(data.bkashNumber, 6, 30)
+        && isValidString(data.bkashPaymentType, 2, 60)
+        && isValidString(data.whatsappIntlNumber, 6, 30)
+        && (!('supportEmail' in data) || isValidOptionalString(data.supportEmail, 254))
+        && data.premiumEnabled is bool
+        && isValidServerTimestamp(data.updatedAt);
+    }
+
+    function isValidCreditCode(data) {
+      return data.keys().hasOnly([
+        'codeMasked', 'planId', 'planName', 'durationDays', 'lifetime',
+        'validityHours', 'status', 'expiresAtMillis', 'batchId', 'orderId',
+        'customerName', 'customerPhone', 'createdByUid', 'usedByUid',
+        'usedByEmail', 'usedByDeviceId', 'createdAt', 'usedAt', 'updatedAt'
+      ])
+        && data.keys().hasAll([
+          'codeMasked', 'planId', 'planName', 'durationDays', 'lifetime',
+          'validityHours', 'status', 'expiresAtMillis', 'createdByUid',
+          'usedByUid', 'createdAt', 'updatedAt'
+        ])
+        && isValidString(data.codeMasked, 4, 48)
+        && isValidString(data.planId, 1, 64)
+        && isValidString(data.planName, 1, 80)
+        && data.durationDays is int && data.durationDays >= 0 && data.durationDays <= 36500
+        && data.lifetime is bool
+        && data.validityHours is int && data.validityHours >= 0 && data.validityHours <= 87600
+        && data.status in ['ACTIVE', 'USED', 'REVOKED', 'EXPIRED']
+        && data.expiresAtMillis is int && data.expiresAtMillis >= 0
+        && (!('batchId' in data) || isValidOptionalString(data.batchId, 80))
+        && (!('orderId' in data) || isValidOptionalString(data.orderId, 80))
+        && (!('customerName' in data) || isValidOptionalString(data.customerName, 120))
+        && (!('customerPhone' in data) || isValidOptionalString(data.customerPhone, 40))
+        && isValidString(data.createdByUid, 1, 128)
+        && isValidOptionalString(data.usedByUid, 128)
+        && (!('usedByEmail' in data) || isValidOptionalString(data.usedByEmail, 254))
+        && (!('usedByDeviceId' in data) || isValidOptionalString(data.usedByDeviceId, 128))
+        && isValidServerTimestamp(data.createdAt)
+        && (!('usedAt' in data) || data.usedAt == null || isValidServerTimestamp(data.usedAt))
+        && isValidServerTimestamp(data.updatedAt);
+    }
+
+    function isValidAdminCodeVaultEntry(data) {
+      return data.keys().hasOnly(['codePlaintext', 'codeMasked', 'planId', 'planName', 'batchId', 'createdByUid', 'createdAt'])
+        && data.keys().hasAll(['codePlaintext', 'codeMasked', 'planId', 'planName', 'createdByUid', 'createdAt'])
+        && isValidString(data.codePlaintext, 8, 64)
+        && isValidString(data.codeMasked, 4, 48)
+        && isValidString(data.planId, 1, 64)
+        && isValidString(data.planName, 1, 80)
+        && (!('batchId' in data) || isValidOptionalString(data.batchId, 80))
+        && isValidString(data.createdByUid, 1, 128)
+        && isValidServerTimestamp(data.createdAt);
+    }
+
+    function isValidSubscription(data, uid) {
+      return data.keys().hasOnly([
+        'uid', 'email', 'customerName', 'customerPhone', 'deviceId',
+        'planId', 'planName', 'lifetime', 'status', 'revoked', 'revokeReason',
+        'lastCodeHash', 'lastCodeMasked', 'orderId', 'expiresAtMillis',
+        'activatedAt', 'updatedAt'
+      ])
+        && data.keys().hasAll([
+          'uid', 'email', 'planId', 'planName', 'lifetime', 'status',
+          'revoked', 'expiresAtMillis', 'activatedAt', 'updatedAt'
+        ])
+        && data.uid == uid
+        && isValidString(data.email, 3, 254)
+        && (!('customerName' in data) || isValidOptionalString(data.customerName, 120))
+        && (!('customerPhone' in data) || isValidOptionalString(data.customerPhone, 40))
+        && (!('deviceId' in data) || isValidOptionalString(data.deviceId, 128))
+        && isValidString(data.planId, 1, 64)
+        && isValidString(data.planName, 1, 80)
+        && data.lifetime is bool
+        && data.status in ['ACTIVE', 'EXPIRED', 'REVOKED']
+        && data.revoked is bool
+        && (!('revokeReason' in data) || isValidOptionalString(data.revokeReason, 240))
+        && (!('lastCodeHash' in data) || isValidOptionalString(data.lastCodeHash, 64))
+        && (!('lastCodeMasked' in data) || isValidOptionalString(data.lastCodeMasked, 48))
+        && (!('orderId' in data) || isValidOptionalString(data.orderId, 80))
+        && data.expiresAtMillis is int && data.expiresAtMillis >= 0
+        && isValidServerTimestamp(data.activatedAt)
+        && isValidServerTimestamp(data.updatedAt);
+    }
+
+    function isValidActivationRecord(data) {
+      return data.keys().hasOnly([
+        'uid', 'email', 'customerName', 'customerPhone', 'deviceId',
+        'planId', 'planName', 'lifetime', 'durationDays', 'codeHash',
+        'codeMasked', 'orderId', 'status', 'expiresAtMillis', 'activatedAt'
+      ])
+        && data.keys().hasAll([
+          'uid', 'email', 'planId', 'planName', 'lifetime', 'durationDays',
+          'codeHash', 'codeMasked', 'status', 'expiresAtMillis', 'activatedAt'
+        ])
+        && isValidString(data.uid, 1, 128)
+        && isValidString(data.email, 3, 254)
+        && (!('customerName' in data) || isValidOptionalString(data.customerName, 120))
+        && (!('customerPhone' in data) || isValidOptionalString(data.customerPhone, 40))
+        && (!('deviceId' in data) || isValidOptionalString(data.deviceId, 128))
+        && isValidString(data.planId, 1, 64)
+        && isValidString(data.planName, 1, 80)
+        && data.lifetime is bool
+        && data.durationDays is int && data.durationDays >= 0 && data.durationDays <= 36500
+        && isValidOptionalString(data.codeHash, 64)
+        && isValidString(data.codeMasked, 4, 48)
+        && (!('orderId' in data) || isValidOptionalString(data.orderId, 80))
+        && data.status in ['ACTIVATED', 'ADMIN_GRANTED']
+        && data.expiresAtMillis is int && data.expiresAtMillis >= 0
+        && isValidServerTimestamp(data.activatedAt);
+    }
+
+    function isValidRedemptionHistory(data) {
+      return data.keys().hasOnly([
+        'uid', 'email', 'codeHash', 'codeMasked', 'planId', 'planName',
+        'lifetime', 'durationDays', 'deviceId', 'expiresAtMillis', 'source', 'redeemedAt'
+      ])
+        && data.keys().hasAll([
+          'uid', 'email', 'codeHash', 'codeMasked', 'planId', 'planName',
+          'lifetime', 'durationDays', 'expiresAtMillis', 'source', 'redeemedAt'
+        ])
+        && isValidString(data.uid, 1, 128)
+        && isValidString(data.email, 3, 254)
+        && isValidOptionalString(data.codeHash, 64)
+        && isValidString(data.codeMasked, 4, 48)
+        && isValidString(data.planId, 1, 64)
+        && isValidString(data.planName, 1, 80)
+        && data.lifetime is bool
+        && data.durationDays is int && data.durationDays >= 0 && data.durationDays <= 36500
+        && (!('deviceId' in data) || isValidOptionalString(data.deviceId, 128))
+        && data.expiresAtMillis is int && data.expiresAtMillis >= 0
+        && data.source in ['CODE_REDEMPTION', 'ADMIN_EXTENSION']
+        && isValidServerTimestamp(data.redeemedAt);
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasOnly(['action', 'actorUid', 'actorEmail', 'targetId', 'summary', 'createdAt'])
+        && data.keys().hasAll(['action', 'actorUid', 'actorEmail', 'targetId', 'summary', 'createdAt'])
+        && isValidString(data.action, 2, 64)
+        && isValidString(data.actorUid, 1, 128)
+        && isValidOptionalString(data.actorEmail, 254)
+        && isValidOptionalString(data.targetId, 128)
+        && isValidString(data.summary, 1, 500)
+        && isValidServerTimestamp(data.createdAt);
+    }
+
+    function isValidPaymentOrder(data, orderId) {
+      return data.keys().hasOnly([
+        'orderId', 'uid', 'email', 'planId', 'planName', 'amountBdt',
+        'bkashTrxId', 'senderBkashNumber', 'customerName', 'customerPhone',
+        'deviceId', 'status', 'adminNote', 'issuedCodeMasked', 'createdAt', 'updatedAt'
+      ])
+        && data.keys().hasAll([
+          'orderId', 'uid', 'planId', 'planName', 'amountBdt',
+          'bkashTrxId', 'senderBkashNumber', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.orderId == orderId
+        && isValidString(data.uid, 1, 128)
+        && (!('email' in data) || isValidOptionalString(data.email, 254))
+        && isValidString(data.planId, 1, 64)
+        && isValidString(data.planName, 1, 80)
+        && data.amountBdt is int && data.amountBdt >= 0 && data.amountBdt <= 1000000
+        && isValidString(data.bkashTrxId, 4, 64)
+        && isValidString(data.senderBkashNumber, 8, 24)
+        && (!('customerName' in data) || isValidOptionalString(data.customerName, 120))
+        && (!('customerPhone' in data) || isValidOptionalString(data.customerPhone, 40))
+        && (!('deviceId' in data) || isValidOptionalString(data.deviceId, 128))
+        && data.status in ['PENDING', 'APPROVED', 'REJECTED']
+        && (!('adminNote' in data) || isValidOptionalString(data.adminNote, 300))
+        && (!('issuedCodeMasked' in data) || isValidOptionalString(data.issuedCodeMasked, 48))
+        && isValidServerTimestamp(data.createdAt)
+        && isValidServerTimestamp(data.updatedAt);
+    }
+
+    // =========================================================================
+    // Atomic One-Time Code Redemption Cross-Document Transaction Proofs
+    // =========================================================================
+
+    function isCodeRedeemedBySelfInTx(codeHash) {
+      let codeBefore = get(/databases/$(database)/documents/credit_codes/$(codeHash)).data;
+      let codeAfter = getAfter(/databases/$(database)/documents/credit_codes/$(codeHash)).data;
+      return isValidSha256Hex(codeHash)
+        && codeBefore.status == 'ACTIVE'
+        && codeBefore.usedByUid == ''
+        && (codeBefore.expiresAtMillis == 0 || codeBefore.expiresAtMillis > request.time.toMillis())
+        && codeAfter.status == 'USED'
+        && codeAfter.usedByUid == request.auth.uid;
+    }
+
+    function isValidUserCodeRedemptionUpdate(codeHash) {
+      let before = resource.data;
+      let after = request.resource.data;
+      return isAuthenticated()
+        && isValidSha256Hex(codeHash)
+        && before.status == 'ACTIVE'
+        && before.usedByUid == ''
+        && (before.expiresAtMillis == 0 || before.expiresAtMillis > request.time.toMillis())
+        && after.diff(before).affectedKeys().hasOnly(['status', 'usedByUid', 'usedByEmail', 'usedByDeviceId', 'usedAt', 'updatedAt'])
+        && after.status == 'USED'
+        && after.usedByUid == request.auth.uid
+        && isValidOptionalString(after.usedByEmail, 254)
+        && isValidOptionalString(after.usedByDeviceId, 128)
+        && isValidServerTimestamp(after.usedAt)
+        && isValidServerTimestamp(after.updatedAt);
+    }
+
+    function isValidUserSubscriptionRedemption(uid, existingSub) {
+      let data = request.resource.data;
+      let codeHash = data.lastCodeHash;
+      let codeBefore = get(/databases/$(database)/documents/credit_codes/$(codeHash)).data;
+      let baseMillis = (existingSub != null && existingSub.expiresAtMillis > request.time.toMillis())
+        ? existingSub.expiresAtMillis
+        : request.time.toMillis();
+      let maxAllowedExpiry = baseMillis + (codeBefore.durationDays * 86400000) + 600000;
+      return isOwner(uid)
+        && isValidSubscription(data, uid)
+        && isCodeRedeemedBySelfInTx(codeHash)
+        && data.planId == codeBefore.planId
+        && data.planName == codeBefore.planName
+        && data.lifetime == codeBefore.lifetime
+        && data.lastCodeMasked == codeBefore.codeMasked
+        && data.status == 'ACTIVE'
+        && data.revoked == false
+        && (
+          (codeBefore.lifetime == true && data.expiresAtMillis == 0) ||
+          (codeBefore.lifetime == false && data.expiresAtMillis > request.time.toMillis() && data.expiresAtMillis <= maxAllowedExpiry)
+        );
+    }
+
+    // =========================================================================
+    // Collection Rules
+    // =========================================================================
+
+    match /users/{uid} {
+      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list: if isOwnerOrClaimAdmin();
+      allow create: if isValidId(uid) && (isOwner(uid) || isAdmin()) && isValidUserProfile(request.resource.data, uid);
+      allow update: if isValidId(uid) && (isOwner(uid) || isAdmin())
+        && isValidUserProfile(request.resource.data, uid)
+        && request.resource.data.createdAt == resource.data.createdAt;
+      allow delete: if isAdmin();
+    }
+
+    match /administrators/{uid} {
+      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list: if isOwnerOrClaimAdmin();
+      allow create: if isValidId(uid) && isAdmin() && isValidAdministrator(request.resource.data, uid);
+      allow update: if isValidId(uid) && isAdmin()
+        && isValidAdministrator(request.resource.data, uid)
+        && request.resource.data.createdAt == resource.data.createdAt;
+      allow delete: if isOwnerOrClaimAdmin();
+    }
+
+    match /premium_plans/{planId} {
+      allow get, list: if isAuthenticated();
+      allow create, update: if isValidId(planId) && isAdmin() && isValidPremiumPlan(request.resource.data);
+      allow delete: if isValidId(planId) && isAdmin();
+    }
+
+    match /app_configuration/{configId} {
+      allow get: if isValidId(configId) && isAuthenticated();
+      allow list: if isOwnerOrClaimAdmin();
+      allow create, update: if isValidId(configId) && isAdmin() && isValidAppConfiguration(request.resource.data);
+      allow delete: if isValidId(configId) && isAdmin();
+    }
+
+    match /credit_codes/{codeHash} {
+      // Users can ONLY look up an exact SHA-256 hash they already hold; NEVER list/enumerate codes
+      allow get: if isValidSha256Hex(codeHash) && isAuthenticated();
+      allow list: if isOwnerOrClaimAdmin();
+      allow create: if isValidSha256Hex(codeHash) && isAdmin() && isValidCreditCode(request.resource.data);
+      allow update: if isValidSha256Hex(codeHash) && (
+        isValidUserCodeRedemptionUpdate(codeHash) ||
+        (isAdmin() && isValidCreditCode(request.resource.data) && request.resource.data.createdAt == resource.data.createdAt)
+      );
+      allow delete: if isAdmin();
+    }
+
+    match /admin_code_vault/{codeHash} {
+      allow get: if isValidSha256Hex(codeHash) && isAdmin();
+      allow list: if isOwnerOrClaimAdmin();
+      allow create: if isValidSha256Hex(codeHash) && isAdmin() && isValidAdminCodeVaultEntry(request.resource.data);
+      allow update: if false;
+      allow delete: if isAdmin();
+    }
+
+    match /subscriptions/{uid} {
+      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list: if isOwnerOrClaimAdmin();
+      allow create: if isValidId(uid) && (
+        isValidUserSubscriptionRedemption(uid, null) ||
+        (isAdmin() && isValidSubscription(request.resource.data, uid))
+      );
+      allow update: if isValidId(uid) && (
+        isValidUserSubscriptionRedemption(uid, resource.data) ||
+        (isAdmin() && isValidSubscription(request.resource.data, uid))
+      );
+      allow delete: if isAdmin();
+    }
+
+    match /activation_records/{recordId} {
+      allow get: if isValidId(recordId) && (isAdmin() || (isAuthenticated() && resource.data.uid == request.auth.uid));
+      allow list: if isOwnerOrClaimAdmin() || (isAuthenticated() && resource.data.uid == request.auth.uid);
+      allow create: if isValidId(recordId) && isValidActivationRecord(request.resource.data) && (
+        (isAuthenticated() && request.resource.data.uid == request.auth.uid && request.resource.data.status == 'ACTIVATED' && isCodeRedeemedBySelfInTx(request.resource.data.codeHash)) ||
+        isAdmin()
+      );
+      allow update, delete: if isAdmin();
+    }
+
+    match /redemption_history/{historyId} {
+      allow get: if isValidId(historyId) && (isAdmin() || (isAuthenticated() && resource.data.uid == request.auth.uid));
+      allow list: if isOwnerOrClaimAdmin() || (isAuthenticated() && resource.data.uid == request.auth.uid);
+      allow create: if isValidId(historyId) && isValidRedemptionHistory(request.resource.data) && (
+        (isAuthenticated() && request.resource.data.uid == request.auth.uid && request.resource.data.source == 'CODE_REDEMPTION' && isCodeRedeemedBySelfInTx(request.resource.data.codeHash)) ||
+        isAdmin()
+      );
+      allow update, delete: if isAdmin();
+    }
+
+    match /audit_logs/{logId} {
+      allow get: if isValidId(logId) && isAdmin();
+      allow list: if isOwnerOrClaimAdmin();
+      allow create: if isValidId(logId) && isValidAuditLog(request.resource.data) && (
+        (isAuthenticated() && request.resource.data.actorUid == request.auth.uid && request.resource.data.action == 'CODE_REDEEMED' && isCodeRedeemedBySelfInTx(request.resource.data.targetId)) ||
+        isAdmin()
+      );
+      allow update, delete: if false;
+    }
+
+    match /payment_orders/{orderId} {
+      allow get: if isValidId(orderId) && (isAdmin() || (isAuthenticated() && resource.data.uid == request.auth.uid));
+      allow list: if isOwnerOrClaimAdmin() || (isAuthenticated() && resource.data.uid == request.auth.uid);
+      allow create: if isValidId(orderId)
+        && isAuthenticated()
+        && isValidPaymentOrder(request.resource.data, orderId)
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.status == 'PENDING'
+        && (!('adminNote' in request.resource.data) || request.resource.data.adminNote == '')
+        && (!('issuedCodeMasked' in request.resource.data) || request.resource.data.issuedCodeMasked == '');
+      allow update: if isValidId(orderId) && isAdmin()
+        && isValidPaymentOrder(request.resource.data, orderId)
+        && request.resource.data.createdAt == resource.data.createdAt;
+      allow delete: if isAdmin();
+    }
+
+    // Global default deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

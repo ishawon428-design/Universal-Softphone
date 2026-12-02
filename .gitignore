@@ -22,3 +22,5 @@ my-upload-key.jks
 *.p12
 keystore.properties
 build-artifacts/
+*-debug.log
+

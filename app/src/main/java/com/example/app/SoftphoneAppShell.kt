@@ -183,6 +183,7 @@ fun SoftphoneAppShell(
                     }
                 }
                 Lifecycle.Event.ON_RESUME -> {
+                    subscriptionViewModel.syncSubscriptionStatus(silent = true)
                     val timeoutMs = prefs.sessionTimeoutSeconds * 1000L
                     if (
                         prefs.appLockEnabled &&

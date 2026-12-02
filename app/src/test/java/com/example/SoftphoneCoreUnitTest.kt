@@ -559,4 +559,113 @@ class SoftphoneCoreUnitTest {
         assertNotNull(lossPct)
         assertTrue("Expected ~16.67% loss, got $lossPct", lossPct!! in 16.0..17.5)
     }
+
+    @Test
+    fun contactMultipleEndpointsParsingAndDeduplication() {
+        val multiContact = ContactEntity(
+            id = 42,
+            name = "Tariq Hasan",
+            phoneNumber = "+8801711000000",
+            additionalPhoneNumbers = "+8801811000000, +880 1711-000000, +8801911000000",
+            sipUri = "sip:tariq@pbx.example.com",
+        )
+        val phones = multiContact.allPhoneNumbers()
+        assertEquals(3, phones.size)
+        assertEquals("+8801711000000", phones[0])
+        assertEquals("+8801811000000", phones[1])
+        assertEquals("+8801911000000", phones[2])
+
+        val endpoints = multiContact.allCallableEndpoints()
+        assertEquals(4, endpoints.size)
+        assertFalse(endpoints[0].isSip)
+        assertTrue(endpoints[3].isSip)
+        assertEquals("sip:tariq@pbx.example.com", endpoints[3].address)
+
+        val emptyContact = ContactEntity(id = 43, name = "Empty Contact")
+        assertTrue(emptyContact.allCallableEndpoints().isEmpty())
+    }
+
+    @Test
+    fun subscriptionCatalogAndBkashWhatsAppProofAndHttpsEnforcement() {
+        val plans = com.example.billing.DefaultSubscriptionCatalog.plans
+        assertEquals(4, plans.size)
+        assertEquals(99, plans.first { it.id == "monthly" }.priceBdt)
+        assertEquals(399, plans.first { it.id == "half_yearly" }.priceBdt)
+        assertEquals(699, plans.first { it.id == "yearly" }.priceBdt)
+        assertEquals(999, plans.first { it.id == "lifetime" }.priceBdt)
+        assertTrue(plans.first { it.id == "lifetime" }.isLifetime)
+
+        val bkashCfg = com.example.billing.BkashPaymentConfig()
+        assertEquals("01326202270", bkashCfg.paymentNumber)
+        assertEquals("8801326202270", bkashCfg.whatsappIntlNumber)
+
+        val proofMsg = com.example.billing.WhatsAppPaymentHelper.buildPaymentProofMessage(
+            orderId = "UP-261201-ABC123",
+            planName = "Yearly Premium",
+            amountBdt = 699,
+            bkashTrxId = "bk9x8a7c",
+            senderBkashNumber = "01711223344",
+            customerName = "Shawon",
+            customerPhone = "01711223344",
+            deviceId = "UPDEV-1234567890",
+        )
+        assertTrue(proofMsg.contains("UP-261201-ABC123"))
+        assertTrue(proofMsg.contains("Yearly Premium"))
+        assertTrue(proofMsg.contains("৳699"))
+        assertTrue(proofMsg.contains("BK9X8A7C"))
+        assertTrue(proofMsg.contains("01711223344"))
+
+        val apiClient = com.example.billing.SubscriptionApiClient()
+        // Blank URL rejected
+        assertTrue(apiClient.validateBaseUrl("").first == null)
+        // Cleartext remote HTTP strictly rejected
+        assertTrue(apiClient.validateBaseUrl("http://api.uniphone.example.com").first == null)
+        // Remote HTTPS accepted
+        assertEquals("https://api.uniphone.example.com", apiClient.validateBaseUrl("https://api.uniphone.example.com/").first)
+        // Loopback local test server allowed
+        assertEquals("http://127.0.0.1:8787", apiClient.validateBaseUrl("http://127.0.0.1:8787").first)
+    }
+
+    @Test
+    fun firebaseCreditCodeCryptoAndSubscriptionStatusEvaluation() {
+        val codes = (1..25).map { com.example.firebase.CreditCodeCrypto.generateActivationCode() }.toSet()
+        assertEquals(25, codes.size)
+        val sample = codes.first()
+        assertTrue(sample.matches(Regex("^UNIPHONE-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$")))
+
+        val normalized = com.example.firebase.CreditCodeCrypto.normalizeCode("  ${sample.lowercase()}  ")
+        assertEquals(sample, normalized)
+
+        val hash1 = com.example.firebase.CreditCodeCrypto.sha256Hex(normalized)
+        val hash2 = com.example.firebase.CreditCodeCrypto.sha256Hex(sample)
+        assertEquals(64, hash1.length)
+        assertEquals(hash1, hash2)
+        assertTrue(hash1.matches(Regex("^[a-f0-9]{64}$")))
+
+        val masked = com.example.firebase.CreditCodeCrypto.maskCode(sample)
+        assertTrue(masked.startsWith("UNIPHONE-****-****-"))
+        assertTrue(masked.endsWith(sample.takeLast(4)))
+
+        val now = 1_800_000_000_000L
+        val activeCode = com.example.firebase.FirebaseCreditCodeDoc(
+            status = "ACTIVE",
+            expiresAtMillis = now + 3_600_000L,
+        )
+        assertEquals("ACTIVE", activeCode.effectiveStatus(now))
+
+        val expiredCode = activeCode.copy(expiresAtMillis = now - 1_000L)
+        assertEquals("EXPIRED", expiredCode.effectiveStatus(now))
+
+        val activeSub = com.example.firebase.FirebaseSubscriptionDoc(
+            uid = "u1",
+            status = "ACTIVE",
+            lifetime = false,
+            expiresAtMillis = now + 86_400_000L,
+        )
+        assertEquals("ACTIVE", activeSub.effectiveStatus(now))
+        assertEquals("EXPIRED", activeSub.copy(expiresAtMillis = now - 1_000L).effectiveStatus(now))
+        assertEquals("REVOKED", activeSub.copy(revoked = true).effectiveStatus(now))
+        assertEquals("ACTIVE", activeSub.copy(lifetime = true, expiresAtMillis = 0L).effectiveStatus(now))
+    }
 }
+

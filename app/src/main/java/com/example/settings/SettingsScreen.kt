@@ -884,7 +884,7 @@ fun SettingsScreen(
                 }
             }
 
-            // 9. Official App Identity Footer (supports silent hidden 7-tap gesture for private admin console)
+            // 9. Official App Identity Footer (silent 5-tap hidden Control Room entry)
             item {
                 SoftphoneSurfaceCard(
                     onClick = {
@@ -895,7 +895,7 @@ fun SettingsScreen(
                             hiddenAdminTapCount += 1
                         }
                         hiddenAdminLastTapMs = now
-                        if (hiddenAdminTapCount >= 7) {
+                        if (hiddenAdminTapCount == 5) {
                             hiddenAdminTapCount = 0
                             onOpenHiddenAdminPanel()
                         }

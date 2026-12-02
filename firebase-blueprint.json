@@ -1,0 +1,259 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated Universal Softphone user account synced with Firebase.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "Firebase Auth UID matching document ID." },
+        "email": { "type": "string", "format": "email", "description": "User email address." },
+        "displayName": { "type": "string", "description": "Display name." },
+        "phone": { "type": "string", "description": "Optional phone number." },
+        "deviceId": { "type": "string", "description": "App installation identifier." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Profile creation server timestamp." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Last sync server timestamp." }
+      },
+      "required": ["uid", "email", "createdAt", "updatedAt"]
+    },
+    "Administrator": {
+      "title": "Administrator",
+      "description": "Authorized Control Room administrator record.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "Firebase Auth UID of the administrator." },
+        "email": { "type": "string", "format": "email", "description": "Administrator email address." },
+        "displayName": { "type": "string", "description": "Administrator display name." },
+        "role": { "type": "string", "enum": ["OWNER", "ADMIN"], "description": "Server-verified administrator role." },
+        "active": { "type": "boolean", "description": "Whether administrator access is currently enabled." },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "role", "active", "createdAt", "updatedAt"]
+    },
+    "PremiumPlan": {
+      "title": "PremiumPlan",
+      "description": "Dynamic BDT subscription plan managed by the administrator.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "description": "Display name of the plan." },
+        "priceBdt": { "type": "integer", "description": "Price in Bangladeshi Taka (BDT)." },
+        "durationLabel": { "type": "string", "description": "Human-readable duration label." },
+        "durationDays": { "type": "integer", "description": "Duration in days (0 for lifetime)." },
+        "lifetime": { "type": "boolean", "description": "True if this plan never expires." },
+        "badge": { "type": "string", "description": "Optional badge label (e.g., Most Popular)." },
+        "active": { "type": "boolean", "description": "Whether the plan is shown to customers." },
+        "sortOrder": { "type": "integer", "description": "Display order." },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "priceBdt", "durationLabel", "durationDays", "lifetime", "active", "sortOrder", "updatedAt"]
+    },
+    "CreditCode": {
+      "title": "CreditCode",
+      "description": "Hashed one-time Premium activation credit code keyed by SHA-256 hash.",
+      "type": "object",
+      "properties": {
+        "codeMasked": { "type": "string", "description": "Masked code preview for audit display." },
+        "planId": { "type": "string", "description": "Associated plan ID." },
+        "planName": { "type": "string", "description": "Associated plan display name." },
+        "durationDays": { "type": "integer", "description": "Subscription duration in days (0 for lifetime)." },
+        "lifetime": { "type": "boolean", "description": "Whether code unlocks Lifetime Premium." },
+        "validityHours": { "type": "integer", "description": "Code redemption validity window in hours." },
+        "status": { "type": "string", "enum": ["ACTIVE", "USED", "REVOKED", "EXPIRED"] },
+        "expiresAtMillis": { "type": "integer", "description": "Epoch millis when unused code expires (0 if never)." },
+        "batchId": { "type": "string", "description": "Batch identifier for bulk-generated codes." },
+        "orderId": { "type": "string", "description": "Optional manual bKash order reference." },
+        "customerName": { "type": "string", "description": "Optional customer name note." },
+        "customerPhone": { "type": "string", "description": "Optional customer phone note." },
+        "createdByUid": { "type": "string", "description": "Admin UID who generated the code." },
+        "usedByUid": { "type": "string", "description": "User UID who redeemed the code (empty while unused)." },
+        "usedByEmail": { "type": "string", "description": "Email of user who redeemed the code." },
+        "usedByDeviceId": { "type": "string", "description": "Device ID that redeemed the code." },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "usedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["codeMasked", "planId", "planName", "durationDays", "lifetime", "validityHours", "status", "expiresAtMillis", "createdByUid", "usedByUid", "createdAt", "updatedAt"]
+    },
+    "AdminCodeVaultEntry": {
+      "title": "AdminCodeVaultEntry",
+      "description": "Admin-only vault storing plaintext generated codes for copying and customer delivery.",
+      "type": "object",
+      "properties": {
+        "codePlaintext": { "type": "string", "description": "Full plaintext activation code visible ONLY to admins." },
+        "codeMasked": { "type": "string" },
+        "planId": { "type": "string" },
+        "planName": { "type": "string" },
+        "batchId": { "type": "string" },
+        "createdByUid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["codePlaintext", "codeMasked", "planId", "planName", "createdByUid", "createdAt"]
+    },
+    "SubscriptionRecord": {
+      "title": "SubscriptionRecord",
+      "description": "Authoritative per-user Premium subscription entitlement keyed by user UID.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "email": { "type": "string", "format": "email" },
+        "customerName": { "type": "string" },
+        "customerPhone": { "type": "string" },
+        "deviceId": { "type": "string" },
+        "planId": { "type": "string" },
+        "planName": { "type": "string" },
+        "lifetime": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["ACTIVE", "EXPIRED", "REVOKED"] },
+        "revoked": { "type": "boolean" },
+        "revokeReason": { "type": "string" },
+        "lastCodeHash": { "type": "string" },
+        "lastCodeMasked": { "type": "string" },
+        "orderId": { "type": "string" },
+        "expiresAtMillis": { "type": "integer", "description": "Epoch millis when subscription expires (0 for lifetime)." },
+        "activatedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "planId", "planName", "lifetime", "status", "revoked", "expiresAtMillis", "activatedAt", "updatedAt"]
+    },
+    "ActivationRecord": {
+      "title": "ActivationRecord",
+      "description": "Immutable record of a Premium activation event.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "email": { "type": "string", "format": "email" },
+        "customerName": { "type": "string" },
+        "customerPhone": { "type": "string" },
+        "deviceId": { "type": "string" },
+        "planId": { "type": "string" },
+        "planName": { "type": "string" },
+        "lifetime": { "type": "boolean" },
+        "durationDays": { "type": "integer" },
+        "codeHash": { "type": "string" },
+        "codeMasked": { "type": "string" },
+        "orderId": { "type": "string" },
+        "status": { "type": "string", "enum": ["ACTIVATED", "ADMIN_GRANTED"] },
+        "expiresAtMillis": { "type": "integer" },
+        "activatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "planId", "planName", "lifetime", "durationDays", "codeHash", "codeMasked", "status", "expiresAtMillis", "activatedAt"]
+    },
+    "RedemptionHistory": {
+      "title": "RedemptionHistory",
+      "description": "Audit-ready record of an activation code redemption.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "email": { "type": "string", "format": "email" },
+        "codeHash": { "type": "string" },
+        "codeMasked": { "type": "string" },
+        "planId": { "type": "string" },
+        "planName": { "type": "string" },
+        "lifetime": { "type": "boolean" },
+        "durationDays": { "type": "integer" },
+        "deviceId": { "type": "string" },
+        "expiresAtMillis": { "type": "integer" },
+        "source": { "type": "string", "enum": ["CODE_REDEMPTION", "ADMIN_EXTENSION"] },
+        "redeemedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "codeHash", "codeMasked", "planId", "planName", "lifetime", "durationDays", "expiresAtMillis", "source", "redeemedAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Append-only security and Control Room activity log.",
+      "type": "object",
+      "properties": {
+        "action": { "type": "string" },
+        "actorUid": { "type": "string" },
+        "actorEmail": { "type": "string" },
+        "targetId": { "type": "string" },
+        "summary": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["action", "actorUid", "actorEmail", "targetId", "summary", "createdAt"]
+    },
+    "AppConfiguration": {
+      "title": "AppConfiguration",
+      "description": "Server-controlled payment and Premium configuration.",
+      "type": "object",
+      "properties": {
+        "bkashNumber": { "type": "string" },
+        "bkashPaymentType": { "type": "string" },
+        "whatsappIntlNumber": { "type": "string" },
+        "supportEmail": { "type": "string" },
+        "premiumEnabled": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["bkashNumber", "bkashPaymentType", "whatsappIntlNumber", "premiumEnabled", "updatedAt"]
+    },
+    "PaymentOrder": {
+      "title": "PaymentOrder",
+      "description": "Manual bKash Send Money payment request awaiting admin verification.",
+      "type": "object",
+      "properties": {
+        "orderId": { "type": "string" },
+        "uid": { "type": "string" },
+        "email": { "type": "string" },
+        "planId": { "type": "string" },
+        "planName": { "type": "string" },
+        "amountBdt": { "type": "integer" },
+        "bkashTrxId": { "type": "string" },
+        "senderBkashNumber": { "type": "string" },
+        "customerName": { "type": "string" },
+        "customerPhone": { "type": "string" },
+        "deviceId": { "type": "string" },
+        "status": { "type": "string", "enum": ["PENDING", "APPROVED", "REJECTED"] },
+        "adminNote": { "type": "string" },
+        "issuedCodeMasked": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["orderId", "uid", "planId", "planName", "amountBdt", "bkashTrxId", "senderBkashNumber", "status", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Signed-in user accounts."
+    },
+    "/administrators/{uid}": {
+      "schema": { "$ref": "#/entities/Administrator" },
+      "description": "Authorized Control Room administrators."
+    },
+    "/premium_plans/{planId}": {
+      "schema": { "$ref": "#/entities/PremiumPlan" },
+      "description": "BDT Premium subscription plans."
+    },
+    "/credit_codes/{codeHash}": {
+      "schema": { "$ref": "#/entities/CreditCode" },
+      "description": "Hashed one-time activation credit codes."
+    },
+    "/admin_code_vault/{codeHash}": {
+      "schema": { "$ref": "#/entities/AdminCodeVaultEntry" },
+      "description": "Admin-only plaintext code vault."
+    },
+    "/subscriptions/{uid}": {
+      "schema": { "$ref": "#/entities/SubscriptionRecord" },
+      "description": "Per-user Premium entitlements."
+    },
+    "/activation_records/{recordId}": {
+      "schema": { "$ref": "#/entities/ActivationRecord" },
+      "description": "Immutable activation proof records."
+    },
+    "/redemption_history/{historyId}": {
+      "schema": { "$ref": "#/entities/RedemptionHistory" },
+      "description": "Immutable code redemption logs."
+    },
+    "/audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Append-only security and admin audit trail."
+    },
+    "/app_configuration/{configId}": {
+      "schema": { "$ref": "#/entities/AppConfiguration" },
+      "description": "App payment and Premium configuration."
+    },
+    "/payment_orders/{orderId}": {
+      "schema": { "$ref": "#/entities/PaymentOrder" },
+      "description": "Pending manual bKash Send Money verification requests."
+    }
+  }
+}

@@ -59,6 +59,7 @@ class SoftphoneViewModelFactory(
         modelClass.isAssignableFrom(com.example.billing.SubscriptionViewModel::class.java) -> com.example.billing.SubscriptionViewModel(
             billingManager = container.billingManager,
             credentialStore = container.credentialStore,
+            firebaseRepository = container.firebasePremiumRepository,
         ) as T
 
         else -> throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")

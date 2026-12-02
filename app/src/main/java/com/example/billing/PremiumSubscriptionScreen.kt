@@ -24,11 +24,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Login
+import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AccountBalanceWallet
+import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Verified
@@ -47,6 +50,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -87,12 +91,11 @@ fun PremiumSubscriptionScreen(
     var activationCodeInput by remember { mutableStateOf("") }
     var customerNameInput by remember { mutableStateOf("") }
     var customerPhoneInput by remember { mutableStateOf("") }
-    var serverUrlInput by remember(state.backendBaseUrl) { mutableStateOf(state.backendBaseUrl) }
-    var showServerConfig by remember(state.backendBaseUrl) { mutableStateOf(state.backendBaseUrl.isBlank()) }
 
     BackHandler(onBack = onNavigateBack)
 
     LaunchedEffect(Unit) {
+        viewModel.trySilentSignIn(context)
         viewModel.messages.collect { onShowSnackbar(it) }
     }
 
@@ -109,15 +112,17 @@ fun PremiumSubscriptionScreen(
                     }
                 },
                 actions = {
-                    IconButton(
-                        onClick = { viewModel.refreshCatalogAndSubscription(silent = false) },
-                        enabled = !state.isLoading,
-                        modifier = Modifier.testTag("premium_refresh_button"),
-                    ) {
-                        if (state.isLoading) {
-                            CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
-                        } else {
-                            Icon(Icons.Default.Refresh, contentDescription = "Sync subscription status")
+                    if (state.isSignedIn) {
+                        IconButton(
+                            onClick = { viewModel.syncSubscriptionStatus(silent = false) },
+                            enabled = !state.isLoading,
+                            modifier = Modifier.testTag("premium_refresh_button"),
+                        ) {
+                            if (state.isLoading) {
+                                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                            } else {
+                                Icon(Icons.Default.Refresh, contentDescription = "Sync Premium status")
+                            }
                         }
                     }
                 },
@@ -189,7 +194,7 @@ fun PremiumSubscriptionScreen(
 
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            text = "Essential SIM/eSIM and primary SIP calling are always Free. Upgrade to Premium for unlimited SIP profiles, enterprise analytics, and branding.",
+                            text = "Essential SIM/eSIM and primary SIP calling are always Free. Activate Premium with a one-time Activation Code to unlock unlimited SIP accounts, advanced analytics, and custom branding.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -220,6 +225,63 @@ fun PremiumSubscriptionScreen(
                                 fontFamily = JetBrainsMonoFamily,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
+                        }
+
+                        HorizontalDivider(color = ext.cardBorder, modifier = Modifier.padding(vertical = 10.dp))
+
+                        if (state.isSignedIn) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.AccountCircle,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                    Text(
+                                        text = state.signedInEmail ?: state.signedInDisplayName ?: "Signed in",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                TextButton(
+                                    onClick = { viewModel.signOut(context) },
+                                    modifier = Modifier.testTag("premium_sign_out_button"),
+                                ) {
+                                    Icon(Icons.AutoMirrored.Filled.Logout, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Sign Out")
+                                }
+                            }
+                        } else {
+                            Button(
+                                onClick = { viewModel.signInWithGoogle(context) },
+                                enabled = !state.isSigningIn,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("premium_google_sign_in_button"),
+                            ) {
+                                if (state.isSigningIn) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(18.dp),
+                                        strokeWidth = 2.dp,
+                                        color = MaterialTheme.colorScheme.onPrimary,
+                                    )
+                                } else {
+                                    Icon(Icons.AutoMirrored.Filled.Login, contentDescription = null, modifier = Modifier.size(18.dp))
+                                }
+                                Spacer(Modifier.width(8.dp))
+                                Text("Sign in with Google to Sync & Activate")
+                            }
                         }
                     }
                 }
@@ -259,14 +321,91 @@ fun PremiumSubscriptionScreen(
                     }
                 }
 
-                // 2. Subscription Plans (BDT Pricing)
+                // 2. Simple Activation Code Entry Card (Primary User Flow)
+                item {
+                    SoftphoneSurfaceCard(
+                        borderColor = ext.sipAccent.copy(alpha = 0.55f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("redeem_code_card"),
+                    ) {
+                        SectionHeader(
+                            title = "Activate Premium with Code",
+                            subtitle = "Enter your one-time Activation Code — everything verifies and activates automatically",
+                            icon = Icons.Default.Key,
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        OutlinedTextField(
+                            value = activationCodeInput,
+                            onValueChange = { activationCodeInput = it.uppercase() },
+                            label = { Text("Activation Code") },
+                            placeholder = { Text("UNIPHONE-XXXX-XXXX-XXXX") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("activation_code_input"),
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = customerNameInput,
+                                onValueChange = { customerNameInput = it },
+                                label = { Text("Your Name (Optional)") },
+                                singleLine = true,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.weight(1f),
+                            )
+                            OutlinedTextField(
+                                value = customerPhoneInput,
+                                onValueChange = { customerPhoneInput = it },
+                                label = { Text("Phone (Optional)") },
+                                singleLine = true,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        Button(
+                            onClick = {
+                                if (!state.isSignedIn) {
+                                    viewModel.signInWithGoogle(context) {
+                                        viewModel.redeemActivationCode(
+                                            rawCode = activationCodeInput,
+                                            customerName = customerNameInput,
+                                            customerPhone = customerPhoneInput,
+                                            onSuccess = { activationCodeInput = "" },
+                                        )
+                                    }
+                                } else {
+                                    viewModel.redeemActivationCode(
+                                        rawCode = activationCodeInput,
+                                        customerName = customerNameInput,
+                                        customerPhone = customerPhoneInput,
+                                        onSuccess = { activationCodeInput = "" },
+                                    )
+                                }
+                            },
+                            enabled = !state.isLoading && !state.isSigningIn && activationCodeInput.trim().length >= 8,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("redeem_activation_button"),
+                        ) {
+                            Icon(Icons.Default.Verified, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Verify & Activate Premium")
+                        }
+                    }
+                }
+
+                // 3. Subscription Plans (BDT Pricing)
                 item {
                     SectionHeader(
-                        title = "Choose a Premium Plan",
-                        subtitle = if (state.plansSyncedFromServer) {
-                            "Live pricing synced from server • Pay via manual bKash"
+                        title = "Premium Plans (BDT)",
+                        subtitle = if (state.plansSyncedFromFirebase) {
+                            "Live pricing • Pay via bKash and receive your Activation Code"
                         } else {
-                            "Standard BDT pricing • Pay via manual bKash Send Money"
+                            "Standard BDT pricing • Pay via bKash and receive your Activation Code"
                         },
                         icon = Icons.Default.WorkspacePremium,
                     )
@@ -329,83 +468,17 @@ fun PremiumSubscriptionScreen(
                         ) {
                             Icon(Icons.Default.AccountBalanceWallet, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
-                            Text("Pay ${plan.formattedPrice} via bKash")
+                            Text("Order ${plan.formattedPrice} via bKash")
                         }
                     }
                 }
 
-                // 3. Activation Code Redemption Card
-                item {
-                    SoftphoneSurfaceCard(
-                        borderColor = ext.sipAccent.copy(alpha = 0.45f),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("redeem_code_card"),
-                    ) {
-                        SectionHeader(
-                            title = "Already Have an Activation Code?",
-                            subtitle = "Enter the one-time code issued by the administrator after bKash verification",
-                            icon = Icons.Default.Key,
-                        )
-                        Spacer(Modifier.height(10.dp))
-                        OutlinedTextField(
-                            value = activationCodeInput,
-                            onValueChange = { activationCodeInput = it.uppercase() },
-                            label = { Text("Activation Code") },
-                            placeholder = { Text("UNIPHONE-XXXX-XXXX-XXXX") },
-                            singleLine = true,
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("activation_code_input"),
-                        )
-                        Spacer(Modifier.height(8.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedTextField(
-                                value = customerNameInput,
-                                onValueChange = { customerNameInput = it },
-                                label = { Text("Your Name (Optional)") },
-                                singleLine = true,
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier.weight(1f),
-                            )
-                            OutlinedTextField(
-                                value = customerPhoneInput,
-                                onValueChange = { customerPhoneInput = it },
-                                label = { Text("Phone (Optional)") },
-                                singleLine = true,
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-                        Spacer(Modifier.height(10.dp))
-                        Button(
-                            onClick = {
-                                viewModel.redeemActivationCode(
-                                    rawCode = activationCodeInput,
-                                    customerName = customerNameInput,
-                                    customerPhone = customerPhoneInput,
-                                    onSuccess = { activationCodeInput = "" },
-                                )
-                            },
-                            enabled = !state.isLoading && activationCodeInput.trim().length >= 8,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("redeem_activation_button"),
-                        ) {
-                            Icon(Icons.Default.Verified, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text("Verify & Activate Premium")
-                        }
-                    }
-                }
-
-                // 4. Recent Submitted bKash Orders & Status
+                // 4. User's Submitted bKash Orders
                 if (state.submittedOrders.isNotEmpty()) {
                     item {
                         SectionHeader(
-                            title = "Your Submitted bKash Orders",
-                            subtitle = "Tap Refresh in the top bar to check admin approval status",
+                            title = "Your Payment Requests",
+                            subtitle = "Status updates automatically once verified",
                             icon = Icons.Default.AccountBalanceWallet,
                         )
                     }
@@ -440,7 +513,7 @@ fun PremiumSubscriptionScreen(
                             if (order.adminNote.isNotBlank()) {
                                 Spacer(Modifier.height(4.dp))
                                 Text(
-                                    text = "Admin Note: ${order.adminNote}",
+                                    text = order.adminNote,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = orderAccent,
                                 )
@@ -449,53 +522,35 @@ fun PremiumSubscriptionScreen(
                     }
                 }
 
-                // 5. Subscription Backend HTTPS Server Configuration
-                item {
-                    SoftphoneSurfaceCard(modifier = Modifier.fillMaxWidth()) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            SectionHeader(
-                                title = "Verification Server (HTTPS)",
-                                subtitle = if (state.backendBaseUrl.isBlank()) {
-                                    "Not configured — required for order submission & activation"
-                                } else {
-                                    state.backendBaseUrl
-                                },
-                                icon = Icons.Default.CloudSync,
-                                modifier = Modifier.weight(1f),
-                            )
-                            OutlinedButton(
-                                onClick = { showServerConfig = !showServerConfig },
-                                modifier = Modifier.testTag("toggle_server_config_button"),
+                // 5. Activation History
+                if (state.redemptionHistory.isNotEmpty()) {
+                    item {
+                        SectionHeader(
+                            title = "Activation History",
+                            subtitle = "Verified activations linked to your account",
+                            icon = Icons.Default.History,
+                        )
+                    }
+                    items(state.redemptionHistory, key = { it.id.ifBlank { "${it.codeMasked}_${it.expiresAtMillis}" } }) { item ->
+                        SoftphoneSurfaceCard(modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Text(if (showServerConfig) "Hide" else "Configure")
+                                Text(item.planName, style = MaterialTheme.typography.titleSmall)
+                                RouteBadgePill(
+                                    label = if (item.lifetime) "LIFETIME" else "${item.durationDays}d",
+                                    accentColor = ext.callActive,
+                                )
                             }
-                        }
-                        if (showServerConfig) {
-                            Spacer(Modifier.height(10.dp))
-                            OutlinedTextField(
-                                value = serverUrlInput,
-                                onValueChange = { serverUrlInput = it },
-                                label = { Text("Backend Base URL (https://...)") },
-                                placeholder = { Text("https://api.yourdomain.com") },
-                                singleLine = true,
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("backend_url_input"),
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = "Code: ${item.codeMasked} • ${item.redeemedAt?.toDate()?.time?.let(::formatSubDate) ?: "Recent"}",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = JetBrainsMonoFamily,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
-                            Spacer(Modifier.height(8.dp))
-                            Button(
-                                onClick = { viewModel.saveBackendBaseUrl(serverUrlInput) },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("save_backend_url_button"),
-                            ) {
-                                Text("Save & Sync Backend")
-                            }
                         }
                     }
                 }
@@ -503,12 +558,12 @@ fun PremiumSubscriptionScreen(
         }
     }
 
-    // Manual bKash Payment Sheet
+    // Manual bKash Payment Instructions Sheet
     selectedPlanForPayment?.let { plan ->
         BkashManualPaymentSheet(
             plan = plan,
             paymentConfig = state.paymentConfig,
-            deviceId = state.deviceId,
+            isSignedIn = state.isSignedIn,
             isLoading = state.isLoading,
             onDismiss = { selectedPlanForPayment = null },
             onCopyNumber = { num ->
@@ -516,14 +571,27 @@ fun PremiumSubscriptionScreen(
                 onShowSnackbar("bKash number $num copied to clipboard.")
             },
             onSubmitOrder = { orderId, trxId, senderNum, custName, custPhone ->
-                viewModel.submitBkashPaymentRequest(
-                    orderId = orderId,
-                    plan = plan,
-                    bkashTrxId = trxId,
-                    senderBkashNumber = senderNum,
-                    customerName = custName,
-                    customerPhone = custPhone,
-                )
+                if (!state.isSignedIn) {
+                    viewModel.signInWithGoogle(context) {
+                        viewModel.submitBkashPaymentRequest(
+                            orderId = orderId,
+                            plan = plan,
+                            bkashTrxId = trxId,
+                            senderBkashNumber = senderNum,
+                            customerName = custName,
+                            customerPhone = custPhone,
+                        )
+                    }
+                } else {
+                    viewModel.submitBkashPaymentRequest(
+                        orderId = orderId,
+                        plan = plan,
+                        bkashTrxId = trxId,
+                        senderBkashNumber = senderNum,
+                        customerName = custName,
+                        customerPhone = custPhone,
+                    )
+                }
             },
             onSendWhatsAppProof = { orderId, trxId, senderNum, custName, custPhone ->
                 val message = WhatsAppPaymentHelper.buildPaymentProofMessage(
@@ -543,7 +611,7 @@ fun PremiumSubscriptionScreen(
                 )
                 if (!opened) {
                     copyToClipboard(context, "WhatsApp Payment Proof", message)
-                    onShowSnackbar("WhatsApp not found. Payment proof message copied to clipboard — send to ${state.paymentConfig.paymentNumber}.")
+                    onShowSnackbar("WhatsApp not found. Payment proof copied — send to ${state.paymentConfig.paymentNumber}.")
                 }
             },
         )
@@ -555,7 +623,7 @@ fun PremiumSubscriptionScreen(
 private fun BkashManualPaymentSheet(
     plan: SubscriptionPlanDto,
     paymentConfig: BkashPaymentConfig,
-    deviceId: String,
+    isSignedIn: Boolean,
     isLoading: Boolean,
     onDismiss: () -> Unit,
     onCopyNumber: (String) -> Unit,
@@ -591,7 +659,6 @@ private fun BkashManualPaymentSheet(
                 color = MaterialTheme.colorScheme.primary,
             )
 
-            // Step 1: Payment Instructions Card
             SoftphoneSurfaceCard(
                 borderColor = ext.sim2Accent.copy(alpha = 0.55f),
                 modifier = Modifier.fillMaxWidth(),
@@ -628,13 +695,12 @@ private fun BkashManualPaymentSheet(
                 }
                 HorizontalDivider(color = ext.cardBorder, modifier = Modifier.padding(vertical = 8.dp))
                 Text(
-                    text = "Order ID: $orderId\nAmount to Send: ${plan.formattedPrice} (BDT)\nNote: Submitting payment creates a PENDING order. Premium activates ONLY after manual admin verification and code redemption.",
+                    text = "Order ID: $orderId\nAmount to Send: ${plan.formattedPrice} (BDT)\nNote: Submitting payment logs a PENDING order. Premium activates once you receive and enter your one-time Activation Code.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
 
-            // Step 2: Transaction Details
             Text("Step 2 — Enter bKash Transaction Details", style = MaterialTheme.typography.titleSmall)
             OutlinedTextField(
                 value = bkashTrxId,
@@ -687,10 +753,15 @@ private fun BkashManualPaymentSheet(
                     .fillMaxWidth()
                     .testTag("submit_bkash_order_button"),
             ) {
-                Text(if (orderSubmitted) "Re-Submit Payment Request (Pending)" else "Submit Payment Request (Pending)")
+                Text(
+                    when {
+                        !isSignedIn -> "Sign in & Submit Request (Pending)"
+                        orderSubmitted -> "Re-Submit Payment Request (Pending)"
+                        else -> "Submit Payment Request (Pending)"
+                    }
+                )
             }
 
-            // Step 3: Send Proof on WhatsApp
             OutlinedButton(
                 onClick = {
                     onSendWhatsAppProof(orderId, bkashTrxId, senderNumber, customerName, customerPhone)
@@ -706,7 +777,7 @@ private fun BkashManualPaymentSheet(
             }
 
             Text(
-                text = "Step 3: After the admin verifies your bKash transaction, you will receive a one-time Activation Code to enter on the Premium screen.",
+                text = "Step 3: After manual bKash verification, you will receive a one-time Activation Code to enter on the Premium screen.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
